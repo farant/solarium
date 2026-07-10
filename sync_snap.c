@@ -64,7 +64,6 @@ static int cmp_ent(const void *a, const void *b)
 /* Fill a SnapEnt from a board SceneObject. */
 static void fill_board(SnapEnt *e, const SceneObject *o)
 {
-    const char *v;
     memset(e, 0, sizeof *e);
     strncpy(e->nid, o->nid ? o->nid : "", NID_LEN);
     e->nid[NID_LEN] = '\0';
@@ -80,11 +79,6 @@ static void fill_board(SnapEnt *e, const SceneObject *o)
     e->x = 0.0f; e->y = 0.0f;
     e->w = (o->mesh_param_count >= 1) ? o->mesh_params[0] : 0.0f;
     e->h = (o->mesh_param_count >= 2) ? o->mesh_params[1] : 0.0f;
-    /* text_size / min_h — boards don't store these */
-    v = ometa(o, "text_size");
-    e->text_size = v ? (float)atof(v) : 0.0f;
-    v = ometa(o, "min_h");
-    e->min_h = v ? (float)atof(v) : 0.0f;
 }
 
 /* Fill a SnapEnt from a card SceneObject.
@@ -128,11 +122,7 @@ static void fill_card(SnapEnt *e, const SceneObject *o, const char *parent_nid)
     e->link      = sdup(ometa(o, "link"));
     e->workspace = sdup(ometa(o, "workspace"));
     e->content   = sdup(o->content);
-    /* pages / active_page / name: cards don't normally carry these but copy
-       them defensively to allow future extension */
-    e->name        = sdup(ometa(o, "name"));
-    e->pages       = sdup(ometa(o, "pages"));
-    e->active_page = sdup(ometa(o, "active_page"));
+    /* pages / active_page / name: never emitted for cards by payload builders */
 
     e->x = o->pos.x;
     e->y = o->pos.y;
@@ -191,6 +181,12 @@ void snap_take(const Scene *s, Snap *out)
         return;
     }
     out->ents = (SnapEnt *)malloc((size_t)count * sizeof(SnapEnt));
+    if (!out->ents) {
+        /* malloc failed; set to empty snapshot and bail (safe OOM mode). */
+        out->ents = NULL;
+        out->count = 0;
+        return;
+    }
 
     /* Second pass: fill. */
     idx = 0;
@@ -338,6 +334,11 @@ static void ops_push(SnapOps *ops, char *line)
         int newcap = ops->cap ? ops->cap * 2 : 8;
         char **newlines = (char **)realloc(ops->lines,
                                            (size_t)newcap * sizeof(char *));
+        if (!newlines) {
+            /* realloc failed; preserve ops state and bail.
+               Caller loses this line in OOM case (acceptable). */
+            return;
+        }
         ops->lines = newlines;
         ops->cap   = newcap;
     }
