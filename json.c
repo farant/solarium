@@ -352,6 +352,7 @@ void jw_init(JsonW *w) {
     w->buf = (char *)malloc(w->cap);
     if (!w->buf) abort();
     w->buf[0] = 0;
+    memset(w->count, 0, sizeof w->count);
 }
 
 void jw_free(JsonW *w) { free(w->buf); w->buf = NULL; w->len = w->cap = 0; }
@@ -359,17 +360,19 @@ void jw_free(JsonW *w) { free(w->buf); w->buf = NULL; w->len = w->cap = 0; }
 void jw_obj_open(JsonW *w) {
     jw_comma(w);
     jw_puts(w, "{");
-    if (w->depth < JW_DEPTH_MAX) w->count[w->depth] = 0;
+    if (w->depth >= JW_DEPTH_MAX) abort();
+    w->count[w->depth] = 0;
     w->depth++;
 }
-void jw_obj_close(JsonW *w) { w->depth--; jw_puts(w, "}"); }
+void jw_obj_close(JsonW *w) { w->depth--; jw_puts(w, "}"); jw_value_end(w); }
 void jw_arr_open(JsonW *w) {
     jw_comma(w);
     jw_puts(w, "[");
-    if (w->depth < JW_DEPTH_MAX) w->count[w->depth] = 0;
+    if (w->depth >= JW_DEPTH_MAX) abort();
+    w->count[w->depth] = 0;
     w->depth++;
 }
-void jw_arr_close(JsonW *w) { w->depth--; jw_puts(w, "]"); }
+void jw_arr_close(JsonW *w) { w->depth--; jw_puts(w, "]"); jw_value_end(w); }
 
 static void jw_escaped(JsonW *w, const char *s) {
     const char *p;

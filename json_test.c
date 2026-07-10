@@ -45,6 +45,14 @@ static int test_writer(void) {
     jw_free(&w);
 
     jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "a"); jw_arr_open(&w); jw_num_long(&w, 1); jw_arr_close(&w);
+    jw_key(&w, "b"); jw_null(&w);
+    jw_obj_close(&w);
+    ok &= jw_check("{\"a\":[1],\"b\":null}", &w, "writer nested-mid");
+    jw_free(&w);
+
+    jw_init(&w);
     jw_str(&w, "ctl:\x01 tab:\t back:\\");
     ok &= jw_check("\"ctl:\\u0001 tab:\\t back:\\\\\"", &w, "writer escapes");
     jw_free(&w);
