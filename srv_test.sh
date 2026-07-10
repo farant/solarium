@@ -56,6 +56,23 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" $BASE/boards)
 [ "$code" = "302" ] || fail "session dead after logout, got $code"
 echo "PASS logout"
 
+# --- sync: device auth + worlds ---
+DTOK=$(curl -fsS -X POST -d '{"user":"fran","pass":"'$PW'","machine":"01MACHAAAAAAAAAAAAAAAAAAAA","name":"itest"}' $BASE/auth/device | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+[ ${#DTOK} = 43 ] || fail "device token, got '$DTOK'"
+echo "PASS device auth"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"user":"fran","pass":"wrongwrong","machine":"01MACHAAAAAAAAAAAAAAAAAAAA","name":"x"}' $BASE/auth/device)
+[ "$code" = "403" ] || fail "device auth bad pass should 403, got $code"
+echo "PASS device auth bad pass"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $DTOK" -d '{"world_id":"01WORLDITESTAAAAAAAAAAAAAA","name":"itest world"}' $BASE/worlds)
+[ "$code" = "200" ] || fail "worlds register should 200, got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $DTOK" -d '{"world_id":"01WORLDITESTAAAAAAAAAAAAAA","name":"renamed"}' $BASE/worlds)
+[ "$code" = "200" ] || fail "worlds re-register idempotent, got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"world_id":"01WORLDITESTAAAAAAAAAAAAAA","name":"x"}' $BASE/worlds)
+[ "$code" = "401" ] || fail "worlds without token should 401, got $code"
+echo "PASS worlds"
+
 i=0
 while [ $i -lt 10 ]; do
     curl -s -o /dev/null -d "user=fran&pass=wrongwrong" $BASE/login

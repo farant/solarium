@@ -15,12 +15,13 @@
 #include "srv_events.h"
 #include "srv_auth.h"
 #include "srv_web.h"
+#include "srv_sync.h"
 #include "nid.h"
 
-typedef struct SrvApp {
+struct SrvApp {
     SrvDb db;
     int   secure_cookies;   /* -s: append "; Secure" (production, behind Caddy) */
-} SrvApp;
+};
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_stop(int sig) { (void)sig; g_stop = 1; }
@@ -51,6 +52,16 @@ static void throttle_key(struct mg_connection *c, char *out, size_t cap) {
     p = p ? p + 1 : xff;
     while (*p == ' ' || *p == '\t') p++;
     if (*p) copy_capped(out, cap, p);
+}
+
+/* ---- srv_sync.h accessors ----------------------------------------------- */
+
+/* srv_app_db: lets srv_sync.c reach the db without seeing SrvApp's layout. */
+SrvDb *srv_app_db(void *app) { return &((SrvApp *)app)->db; }
+
+/* srv_app_throttle_key: exports the loopback-XFF keying rule to srv_sync.c. */
+void srv_app_throttle_key(struct mg_connection *c, char *out, size_t cap) {
+    throttle_key(c, out, cap);
 }
 
 /* ---- response helpers --------------------------------------------------- */
@@ -102,20 +113,23 @@ static long req_user(struct mg_connection *c, SrvApp *app,
 
 /* ---- handlers ----------------------------------------------------------- */
 
-static int h_health(struct mg_connection *c, SrvApp *app) {
+static int h_health(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     (void)app;
     mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                  "Content-Length: 3\r\nConnection: close\r\n\r\nok\n");
     return 200;
 }
 
-static int h_root(struct mg_connection *c, SrvApp *app) {
+static int h_root(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     (void)app;
     send_redirect(c, "/boards", NULL);
     return 302;
 }
 
-static int h_login_get(struct mg_connection *c, SrvApp *app) {
+static int h_login_get(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     Sb b;
     if (req_user(c, app, NULL) > 0) {
         send_redirect(c, "/boards", NULL);
@@ -128,7 +142,8 @@ static int h_login_get(struct mg_connection *c, SrvApp *app) {
     return 200;
 }
 
-static int h_login_post(struct mg_connection *c, SrvApp *app) {
+static int h_login_post(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     char body[4096], probe[1], user[64], pass[256];
     char token[SRV_TOKEN_CHARS + 1];
     char cookie[256];
@@ -178,14 +193,16 @@ static int h_login_post(struct mg_connection *c, SrvApp *app) {
     return 302;
 }
 
-static int h_logout_post(struct mg_connection *c, SrvApp *app) {
+static int h_logout_post(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     char tok[SRV_TOKEN_CHARS + 1];
     if (req_user(c, app, tok) > 0) srv_auth_logout(&app->db, tok);
     send_redirect(c, "/login", "Set-Cookie: sid=; Path=/; HttpOnly; Max-Age=0\r\n");
     return 302;
 }
 
-static int h_boards_get(struct mg_connection *c, SrvApp *app) {
+static int h_boards_get(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
     sqlite3 *r;
     sqlite3_stmt *st = NULL;
     WebBoardRow *rows;
@@ -237,7 +254,7 @@ static int h_boards_get(struct mg_connection *c, SrvApp *app) {
 typedef struct Route {
     const char *method;
     const char *path;
-    int (*fn)(struct mg_connection *c, SrvApp *app);
+    int (*fn)(struct mg_connection *c, void *app);
 } Route;
 
 static const Route ROUTES[] = {
@@ -245,8 +262,10 @@ static const Route ROUTES[] = {
     { "GET",  "/",       h_root        },
     { "GET",  "/login",  h_login_get   },
     { "POST", "/login",  h_login_post  },
-    { "POST", "/logout", h_logout_post },
-    { "GET",  "/boards", h_boards_get  }
+    { "POST", "/logout",      h_logout_post  },
+    { "GET",  "/boards",      h_boards_get   },
+    { "POST", "/auth/device", h_auth_device  },
+    { "POST", "/worlds",      h_worlds       }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {
@@ -363,6 +382,7 @@ int main(int argc, char **argv) {
     }
 
     if (srv_db_open(&app.db, dbpath) != 0) return 1;
+    srv_auth_sweep(&app.db);   /* drop expired sessions + stale throttle rows */
 
     opts[n++] = "listening_ports";    opts[n++] = port;
     opts[n++] = "num_threads";        opts[n++] = "8";
