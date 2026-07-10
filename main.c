@@ -681,7 +681,7 @@ typedef struct AppState {
     sol_bool    sync_apply_active;    /* suppress the journal hook during remote apply */
     char        sync_status_msg[256];
     double      sync_status_until;    /* show msg until this time */
-    int         sync_signin_step;     /* 0 none, 1 awaiting user, 2 awaiting pass, 3 request in flight */
+    int         sync_signin_step;     /* 0 none, 1 user collected/awaiting pass, 3 request in flight */
     char        sync_signin_user[64];
     int         sync_http_seq;        /* id space for non-engine requests (sign-in, worlds) */
 } AppState;
@@ -5640,9 +5640,10 @@ static sol_bool app_scene_save(AppState *st) {
 
 /* L reverts to the palace on disk mid-session (the manual "reload my save" key) */
 static void cmd_reload_scene(AppState *st) {
-    if (load_palace(st))
+    if (load_palace(st)) {
         printf("reloaded scene.stml: %u objects\n", (unsigned)st->scene.count);
-    else
+        sync_world_changed(st);   /* reset shadow + maybe (re)start engine */
+    } else
         fprintf(stderr, "scene.stml did not load — keeping the live scene\n");
 }
 
@@ -11976,7 +11977,6 @@ static sol_bool load_palace(AppState *st) {
     folderbook_materialize(&st->scene);           /* re-apply the leather covers */
     st->routes_last_t = 0.0;   /* fresh world: re-solve doorway-label routes next frame */
     bind_runtime_handles(st);
-    sync_world_changed(st);   /* reset shadow + maybe (re)start engine */
     adopt_legacy_motion(st);         /* pre-component saves get their dance back */
     {
         SceneObject *p = scene_get(&st->scene, st->page_handle);
