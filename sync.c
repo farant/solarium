@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define SYNC_SEP " · "
+#define SYNC_SEP_LEN 4 /* UTF-8 middle-dot: space (1) + dot (2 bytes) + space (1) */
+
 /* ---------------------------------------------------------------------------
    Internal helpers
    --------------------------------------------------------------------------- */
@@ -43,7 +46,8 @@ static void start_push(SyncEngine *e, double now)
 {
     char **lines = NULL;
     int n, i, batch;
-    char url[SYNCSTORE_URL_CAP + 16]; /* "/sync/push" = 10 chars + NUL */
+    /* e->url(255) + "/sync/push" (10) + NUL = 266 bytes; 16 bytes headroom */
+    char url[SYNCSTORE_URL_CAP + 16];
     JsonW jw;
 
     (void)now;
@@ -87,7 +91,9 @@ static void start_push(SyncEngine *e, double now)
 
 static void start_pull(SyncEngine *e)
 {
-    char url[SYNCSTORE_URL_CAP + 64]; /* world= + after= + NUL */
+    /* worst-case: e->url(255) + "/sync/pull?world=" (17) + world_id(26) +
+       "&after=" (7) + cursor(20-digit long) + NUL = ~326 bytes */
+    char url[SYNCSTORE_URL_CAP + 96];
 
     sprintf(url, "%s/sync/pull?world=%s&after=%ld",
             e->url, e->world_id, e->cursor);
@@ -319,16 +325,16 @@ void sync_status(const SyncEngine *e, double now, char *out, int cap)
 
     if (e->last_pull_t > 0.0) {
         double ago = now - e->last_pull_t;
-        sprintf(tmp, "%s · %d queued · pulled %.0fs ago", state_name, queued, ago);
+        sprintf(tmp, "%s" SYNC_SEP "%d queued" SYNC_SEP "pulled %.0fs ago", state_name, queued, ago);
     } else {
-        sprintf(tmp, "%s · %d queued · never pulled", state_name, queued);
+        sprintf(tmp, "%s" SYNC_SEP "%d queued" SYNC_SEP "never pulled", state_name, queued);
     }
 
     if (e->last_error[0]) {
         int tlen = (int)strlen(tmp);
         int elen = (int)strlen(e->last_error);
-        if (tlen + 3 + elen < (int)sizeof(tmp) - 1) {
-            strcat(tmp, " · ");
+        if (tlen + SYNC_SEP_LEN + elen < (int)sizeof(tmp) - 1) {
+            strcat(tmp, SYNC_SEP);
             strcat(tmp, e->last_error);
         }
     }
