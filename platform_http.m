@@ -33,7 +33,15 @@ static void push_result(int rid, int status, NSData *data) {
             if (data && r->body_len > 0) memcpy(r->body, data.bytes, (size_t)r->body_len);
             r->body[r->body_len] = 0;
         } else {
-            r->body_len = 0;
+            /* OOM: deliver an empty (non-NULL) body so the "never NULL" contract
+               holds; if even 1 byte is unavailable, drop the slot entirely */
+            r->body = (char *)malloc(1);
+            if (r->body) {
+                r->body[0] = 0;
+                r->body_len = 0;
+            } else {
+                g_count--;   /* roll back the enqueue; nothing usable to deliver */
+            }
         }
     }
     pthread_mutex_unlock(&g_lock);
