@@ -14066,6 +14066,15 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
     if (cmd != 0 || !ref || !ref[0]) return 0;
     if (!st->sync_store_ok || !st->scene.world_id[0]) return 0;
 
+    /* --- load arrivals first so we abort before touching the scene ---------- */
+    nlines = syncstore_arrivals_load(&st->sync_store, st->scene.world_id, &lines);
+    if (nlines < 0) {
+        /* read error or file too large — abort without wiping the arrivals file */
+        sprintf(st->sync_status_msg, "arrivals: read error, retrying later");
+        st->sync_status_until = glfwGetTime() + 6.0;
+        return 1;  /* stay open so the user can try again */
+    }
+
     /* --- create the board (cmd_mint_whiteboard geometry) ------------------- */
     /* If the board already exists (copies-share-identity), skip creation and
        replay events against the existing handle (never make a duplicate-nid object). */
@@ -14101,13 +14110,6 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
     placed_n++;
 
     /* --- replay parked events --------------------------------------------- */
-    nlines = syncstore_arrivals_load(&st->sync_store, st->scene.world_id, &lines);
-    if (nlines < 0) {
-        /* read error or file too large — abort without wiping the arrivals file */
-        sprintf(st->sync_status_msg, "arrivals: read error, retrying later");
-        st->sync_status_until = glfwGetTime() + 6.0;
-        return 1;  /* stay open so the user can try again */
-    }
     kept   = (char **)malloc((size_t)(nlines > 0 ? nlines : 1) * sizeof(char *));
     if (!kept) {
         Snap new_shadow;
@@ -17280,7 +17282,7 @@ static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
         if (!saved) all_ok = SOL_FALSE;       /* failed save: hold the cursor (spec §8) */
     }
     st->sync_apply_active = SOL_FALSE;
-    if (all_ok) {  /* always true today: sync_apply_one only returns SOL_FALSE on parse failure, caught earlier */
+    if (all_ok) {  /* false if any event failed OR the batch save failed; shadow intentionally NOT refreshed so cursor holds and a retry re-applies */
         /* shadow absorbs remote changes so the next local save doesn't re-diff them */
         Snap new_shadow;
         new_shadow.ents = NULL; new_shadow.count = 0;
@@ -17294,40 +17296,47 @@ static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
     return all_ok;
 }
 
-/* Per-frame: drain http_poll results for the sign-in sequence. */
+/* Per-frame: drain http_poll results for the entire control range.
+   Drains unconditionally every frame so /worlds acks (and any other
+   control-range fire-and-forget requests) don't accumulate in the
+   32-slot http queue and strand the engine's inflight reply.
+   Sign-in handling only fires when step==3 AND the id matches. */
 static void sync_signin_poll(AppState *st) {
     HttpResult results[4];
     HttpResult *r;
     int i, n;
-    if (st->sync_signin_step != 3) return;
-    /* Only drain control-range ids so we never steal the engine's results. */
+    /* Always drain control-range ids so the queue stays bounded. */
     n = http_poll_range(results, 4, SYNC_CTRL_ID_BASE, INT_MAX);
     for (i = 0; i < n; i++) {
         r = &results[i];
-        if (r->id != st->sync_http_seq) { free(r->body); continue; }
-        st->sync_signin_step = 0;
-        if (r->status == 200) {
-            JsonValue *root;
-            const char *tok;
-            const char *env;
-            char url[SYNCSTORE_URL_CAP];
-            root = json_parse(r->body);
-            tok = json_string(json_member(root, "token"));
-            env = getenv("SOLARIUM_SYNC_URL");
-            if (!env) env = "http://127.0.0.1:8080";
-            strncpy(url, env, sizeof url - 1);
-            url[sizeof url - 1] = '\0';
-            if (tok && tok[0]) {
-                syncstore_token_save(&st->sync_store, url, tok);
-                sprintf(st->sync_status_msg, "signed in");
+        /* Only process the sign-in response when we're waiting for one
+           and this result matches the id we sent. All other results
+           (e.g. /worlds acks) are fire-and-forget — just free them. */
+        if (st->sync_signin_step == 3 && r->id == st->sync_http_seq) {
+            st->sync_signin_step = 0;
+            if (r->status == 200) {
+                JsonValue *root;
+                const char *tok;
+                const char *env;
+                char url[SYNCSTORE_URL_CAP];
+                root = json_parse(r->body);
+                tok = json_string(json_member(root, "token"));
+                env = getenv("SOLARIUM_SYNC_URL");
+                if (!env) env = "http://127.0.0.1:8080";
+                strncpy(url, env, sizeof url - 1);
+                url[sizeof url - 1] = '\0';
+                if (tok && tok[0]) {
+                    syncstore_token_save(&st->sync_store, url, tok);
+                    sprintf(st->sync_status_msg, "signed in");
+                } else {
+                    sprintf(st->sync_status_msg, "sign-in: no token in response");
+                }
+                json_free(root);
             } else {
-                sprintf(st->sync_status_msg, "sign-in: no token in response");
+                sprintf(st->sync_status_msg, "sign-in failed (HTTP %d)", r->status);
             }
-            json_free(root);
-        } else {
-            sprintf(st->sync_status_msg, "sign-in failed (HTTP %d)", r->status);
+            st->sync_status_until = glfwGetTime() + 6.0;
         }
-        st->sync_status_until = glfwGetTime() + 6.0;
         free(r->body);
     }
 }
