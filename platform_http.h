@@ -21,5 +21,9 @@ void http_request(int id, const char *url, const char *bearer,
 /* Drain up to max completed results; returns the count. Thread-safe against
    the session's completion callbacks; call from the main loop. */
 int  http_poll(HttpResult *out, int max);
+/* Like http_poll but only drains results whose id is in [id_lo, id_hi]
+   (inclusive); results outside the range are left in the queue (compacted
+   in-place). Use to give disjoint id ranges to independent pollers. */
+int  http_poll_range(HttpResult *out, int max, int id_lo, int id_hi);
 
 #endif /* PLATFORM_HTTP_H */

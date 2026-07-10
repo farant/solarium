@@ -4,6 +4,12 @@
 #include <math.h>                /* cosf — spot-light cone cosines (item 9a) */
 #include <time.h>                /* time — seeds the codex mint (P3 item 9) */
 #include <unistd.h>              /* getcwd — sync world-changed path */
+#include <limits.h>              /* INT_MAX — http_poll_range upper bound */
+
+/* Disjoint id ranges: the sync engine uses [1, SYNC_CTRL_ID_BASE-1];
+   control requests (sign-in, worlds) use [SYNC_CTRL_ID_BASE, INT_MAX].
+   Neither poller can see or free the other's results. */
+#define SYNC_CTRL_ID_BASE 1000000
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>          /* platform: window, input, time — not GL */
@@ -5582,7 +5588,10 @@ static void cmd_rescan_mirrors(AppState *st) {
    assert makes drift a compile error, the wrapper keeps the call well-typed. */
 typedef char http_result_size_check[sizeof(HttpResult) == sizeof(SyncHttpResult) ? 1 : -1];
 static int http_poll_wrap(SyncHttpResult *out, int max) {
-    return http_poll((HttpResult *)out, max);
+    /* The engine owns the low id range [1, SYNC_CTRL_ID_BASE-1]; control
+       requests (sign-in, worlds) own [SYNC_CTRL_ID_BASE, INT_MAX].
+       Using http_poll_range ensures neither poller frees the other's bodies. */
+    return http_poll_range((HttpResult *)out, max, 1, SYNC_CTRL_ID_BASE - 1);
 }
 
 /* After any world load/swap: reset the diff shadow (the no-phantom-deletes
@@ -5593,8 +5602,15 @@ static void sync_world_changed(AppState *st) {
     char tok[64];
     char prev[SYNCSTORE_PATH_CAP];
     char scene_path[SYNCSTORE_PATH_CAP];
-    snap_free(&st->sync_shadow);
-    snap_take(&st->scene, &st->sync_shadow);
+    {
+        Snap new_shadow;
+        new_shadow.ents = NULL; new_shadow.count = 0;
+        if (snap_take(&st->scene, &new_shadow)) {
+            snap_free(&st->sync_shadow);
+            st->sync_shadow = new_shadow;
+        }
+        /* on OOM: leave old shadow intact to avoid phantom deletes */
+    }
     st->sync_engine_on = SOL_FALSE;
     if (!st->sync_store_ok || !st->scene.world_id[0]) return;
     if (!getcwd(scene_path, sizeof scene_path - 16)) scene_path[0] = 0;
@@ -5626,14 +5642,17 @@ static sol_bool app_scene_save(AppState *st) {
         Snap now_snap;
         SnapOps ops;
         int i;
-        snap_take(&st->scene, &now_snap);
-        snap_diff(&st->sync_shadow, &now_snap, &ops);
-        for (i = 0; i < ops.count; i++)
-            syncstore_journal_append(&st->sync_store, st->scene.world_id, ops.lines[i]);
-        if (ops.count > 0 && st->sync_engine_on) sync_wake(&st->sync);
-        snap_ops_free(&ops);
-        snap_free(&st->sync_shadow);
-        st->sync_shadow = now_snap;
+        now_snap.ents = NULL; now_snap.count = 0;
+        if (snap_take(&st->scene, &now_snap)) {
+            snap_diff(&st->sync_shadow, &now_snap, &ops);
+            for (i = 0; i < ops.count; i++)
+                syncstore_journal_append(&st->sync_store, st->scene.world_id, ops.lines[i]);
+            if (ops.count > 0 && st->sync_engine_on) sync_wake(&st->sync);
+            snap_ops_free(&ops);
+            snap_free(&st->sync_shadow);
+            st->sync_shadow = now_snap;
+        }
+        /* on OOM: skip diff+journal+shadow swap; old shadow stays intact */
     }
     return ok;
 }
@@ -8661,13 +8680,14 @@ static sol_bool can_sync_push(AppState *st) {
    §2 same-machine duplicate resolution). */
 static void cmd_sync_fork(AppState *st) {
     nid_generate(st->scene.world_id);
+    st->scene.world_sync = SOL_FALSE; /* explicit re-opt-in required via "Sync this world" */
     if (st->sync_store_ok) {
         syncstore_journal_clear(&st->sync_store, st->scene.world_id);
         syncstore_cursor_save(&st->sync_store, st->scene.world_id, 0);
     }
     app_scene_save(st);
     sync_world_changed(st);
-    sprintf(st->sync_status_msg, "forked — this file is now its own world");
+    sprintf(st->sync_status_msg, "forked — new local world; use Sync this world to re-sync");
     st->sync_status_until = glfwGetTime() + 6.0;
 }
 static sol_bool can_sync_fork(AppState *st) {
@@ -14047,28 +14067,33 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
     if (!st->sync_store_ok || !st->scene.world_id[0]) return 0;
 
     /* --- create the board (cmd_mint_whiteboard geometry) ------------------- */
-    memset(&empty, 0, sizeof empty);
-    f = camera_forward(&st->camera);
-    f.y = 0.0f;
-    if (vec3_dot(f, f) < 1e-6f) f = vec3_make(0.0f, 0.0f, -1.0f);
-    f   = vec3_normalize(f);
-    pos = vec3_add(st->camera.pos, vec3_scale(f, 2.2f));
-    pos.y = mint_ground(st, pos) + 0.9f;
-    yaw   = atan2f(-f.x, -f.z);
-    one   = vec3_make(1.0f, 1.0f, 1.0f);
-    h = scene_add(&st->scene, 0, empty, pos,
-                  quat_from_axis_angle(vec3_make(0.0f, 1.0f, 0.0f), yaw), one);
-    scene_mesh_ref_set(&st->scene, h, "board");
-    scene_meta_set(&st->scene, h, "name", "board");
-    scene_meta_set(&st->scene, h, "workspace",
-                   st->scene.active_ws[0] ? st->scene.active_ws : "home");
-    /* overwrite the minted nid with the parked board nid */
-    o = scene_get(&st->scene, h);
-    if (o) {
-        free(o->nid);
-        o->nid = reader_strdup(ref);
+    /* If the board already exists (copies-share-identity), skip creation and
+       replay events against the existing handle (never make a duplicate-nid object). */
+    h = scene_handle_for_nid(&st->scene, ref);
+    if (!h) {
+        memset(&empty, 0, sizeof empty);
+        f = camera_forward(&st->camera);
+        f.y = 0.0f;
+        if (vec3_dot(f, f) < 1e-6f) f = vec3_make(0.0f, 0.0f, -1.0f);
+        f   = vec3_normalize(f);
+        pos = vec3_add(st->camera.pos, vec3_scale(f, 2.2f));
+        pos.y = mint_ground(st, pos) + 0.9f;
+        yaw   = atan2f(-f.x, -f.z);
+        one   = vec3_make(1.0f, 1.0f, 1.0f);
+        h = scene_add(&st->scene, 0, empty, pos,
+                      quat_from_axis_angle(vec3_make(0.0f, 1.0f, 0.0f), yaw), one);
+        scene_mesh_ref_set(&st->scene, h, "board");
+        scene_meta_set(&st->scene, h, "name", "board");
+        scene_meta_set(&st->scene, h, "workspace",
+                       st->scene.active_ws[0] ? st->scene.active_ws : "home");
+        /* overwrite the minted nid with the parked board nid */
+        o = scene_get(&st->scene, h);
+        if (o) {
+            free(o->nid);
+            o->nid = reader_strdup(ref);
+        }
+        scene_resolve_meshes(&st->scene);
     }
-    scene_resolve_meshes(&st->scene);
 
     /* record the board as placed so card-events for it will find a known handle */
     strncpy(placed_nids[placed_n], ref, NID_LEN);
@@ -14077,14 +14102,24 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
 
     /* --- replay parked events --------------------------------------------- */
     nlines = syncstore_arrivals_load(&st->sync_store, st->scene.world_id, &lines);
+    if (nlines < 0) {
+        /* read error or file too large — abort without wiping the arrivals file */
+        sprintf(st->sync_status_msg, "arrivals: read error, retrying later");
+        st->sync_status_until = glfwGetTime() + 6.0;
+        return 1;  /* stay open so the user can try again */
+    }
     kept   = (char **)malloc((size_t)(nlines > 0 ? nlines : 1) * sizeof(char *));
     if (!kept) {
+        Snap new_shadow;
         syncstore_lines_free(lines, nlines);
         st->sync_apply_active = SOL_TRUE;
         app_scene_save(st);
         st->sync_apply_active = SOL_FALSE;
-        snap_free(&st->sync_shadow);
-        snap_take(&st->scene, &st->sync_shadow);
+        new_shadow.ents = NULL; new_shadow.count = 0;
+        if (snap_take(&st->scene, &new_shadow)) {
+            snap_free(&st->sync_shadow);
+            st->sync_shadow = new_shadow;
+        }
         return 1;
     }
     st->sync_apply_active = SOL_TRUE;
@@ -14126,11 +14161,17 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
             kept[nkept++] = lines[i];
         }
     }
-    st->sync_apply_active = SOL_FALSE;
+    st->sync_apply_active = SOL_TRUE;
     app_scene_save(st);
-    /* refresh shadow so the next local save doesn't re-diff the replayed ops */
-    snap_free(&st->sync_shadow);
-    snap_take(&st->scene, &st->sync_shadow);
+    st->sync_apply_active = SOL_FALSE;
+    {
+        Snap new_shadow;
+        new_shadow.ents = NULL; new_shadow.count = 0;
+        if (snap_take(&st->scene, &new_shadow)) {
+            snap_free(&st->sync_shadow);
+            st->sync_shadow = new_shadow;
+        }
+    }
     syncstore_arrivals_rewrite(&st->sync_store, st->scene.world_id, kept, nkept);
     /* free only the KEPT lines (replayed ones were already freed above) */
     for (i = 0; i < nkept; i++) free(kept[i]);
@@ -17234,12 +17275,20 @@ static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
         if (origin && strcmp(origin, st->sync_machine) == 0) continue; /* echo */
         if (!sync_apply_one(st, ev)) all_ok = SOL_FALSE;
     }
-    if (n > 0) app_scene_save(st);  /* one save per batch; hook suppressed */
+    if (n > 0) {
+        sol_bool saved = app_scene_save(st);  /* one save per batch; hook suppressed */
+        if (!saved) all_ok = SOL_FALSE;       /* failed save: hold the cursor (spec §8) */
+    }
     st->sync_apply_active = SOL_FALSE;
     if (all_ok) {  /* always true today: sync_apply_one only returns SOL_FALSE on parse failure, caught earlier */
         /* shadow absorbs remote changes so the next local save doesn't re-diff them */
-        snap_free(&st->sync_shadow);
-        snap_take(&st->scene, &st->sync_shadow);
+        Snap new_shadow;
+        new_shadow.ents = NULL; new_shadow.count = 0;
+        if (snap_take(&st->scene, &new_shadow)) {
+            snap_free(&st->sync_shadow);
+            st->sync_shadow = new_shadow;
+        }
+        /* on OOM: keep old shadow; next diff may produce spurious updates, but no mass deletes */
     }
     json_free(arr);
     return all_ok;
@@ -17251,7 +17300,8 @@ static void sync_signin_poll(AppState *st) {
     HttpResult *r;
     int i, n;
     if (st->sync_signin_step != 3) return;
-    n = http_poll(results, 4);
+    /* Only drain control-range ids so we never steal the engine's results. */
+    n = http_poll_range(results, 4, SYNC_CTRL_ID_BASE, INT_MAX);
     for (i = 0; i < n; i++) {
         r = &results[i];
         if (r->id != st->sync_http_seq) { free(r->body); continue; }
@@ -17290,6 +17340,8 @@ int main(void) {
     state.hover_corner = -1;   /* no resize-corner hovered yet */
     state.active_cmds      = g_commands;    /* palette binds the global registry by default */
     state.active_cmd_count = G_COMMAND_COUNT;
+    /* seed control id seq so first increment lands at SYNC_CTRL_ID_BASE */
+    state.sync_http_seq = SYNC_CTRL_ID_BASE - 1;
 
     asset_store_init(&g_mesh_assets,    mesh_asset_destroy,   NULL);
     asset_store_init(&g_tex_assets,     tex_asset_destroy,    NULL);

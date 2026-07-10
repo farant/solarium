@@ -132,6 +132,20 @@ int main(void) {
         expect(g_req_count == before + 1, "retry after backoff");
     }
 
+    /* deterministic 4xx (not 401) -> stop (SIGNED_OUT), no retry */
+    sync_init(&e, t, &store, W, "http://x", "TOK");
+    syncstore_journal_append(&store, W, "{\"client_op\":\"D\"}");
+    now += 0.1; sync_tick(&e, now, fake_apply, NULL);
+    respond(400, "{\"error\":\"bad request\"}");
+    {
+        int before = g_req_count;
+        now += 0.1; sync_tick(&e, now, fake_apply, NULL);
+        expect(e.state == SYNC_SIGNED_OUT, "400 stops engine (no retry)");
+        /* confirm no retry: tick ahead past any backoff window */
+        now += 400.0; sync_tick(&e, now, fake_apply, NULL);
+        expect(g_req_count == before, "no retry after 400");
+    }
+
     system("rm -rf " BASE);
     printf(g_fail ? "sync_test: FAIL\n" : "sync_test: all ok\n");
     return g_fail;

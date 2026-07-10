@@ -125,6 +125,27 @@ int main(void) {
     snap_free(&a);
     snap_free(&b);
 
+    /* I4: empty world snap_take returns SOL_TRUE and produces zero-ops vs empty shadow */
+    {
+        Scene empty_s;
+        Snap  ea, eb;
+        SnapOps eops;
+        sol_bool took;
+        scene_init(&empty_s);
+        ea.ents = NULL; ea.count = 0;
+        took = snap_take(&empty_s, &ea);
+        expect(took == SOL_TRUE, "empty-world snap_take returns SOL_TRUE");
+        expect(ea.count == 0, "empty-world snap has zero entities");
+        eb.ents = NULL; eb.count = 0;
+        snap_take(&empty_s, &eb);
+        snap_diff(&ea, &eb, &eops);
+        expect(eops.count == 0, "empty->empty diff produces zero ops (no phantom deletes)");
+        snap_ops_free(&eops);
+        snap_free(&ea);
+        snap_free(&eb);
+        scene_free(&empty_s);
+    }
+
     scene_free(&s);
     printf(g_fail ? "sync_snap_test: FAIL\n" : "sync_snap_test: all ok\n");
     return g_fail;

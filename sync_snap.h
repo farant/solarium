@@ -26,7 +26,7 @@ typedef struct { SnapEnt *ents; int count; } Snap;
 
 typedef struct { char **lines; int count; int cap; } SnapOps;
 
-void snap_take(const Scene *s, Snap *out);          /* sorted by nid */
+sol_bool snap_take(const Scene *s, Snap *out); /* sorted by nid; SOL_FALSE on malloc failure (caller must NOT diff/swap shadow) */
 void snap_free(Snap *sn);
 /* diff old->new: emits complete journal lines (op JSON objects, spec §10
    push format, client_op minted per line via nid_generate). */

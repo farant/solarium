@@ -85,3 +85,24 @@ int http_poll(HttpResult *out, int max) {
     pthread_mutex_unlock(&g_lock);
     return n;
 }
+
+int http_poll_range(HttpResult *out, int max, int id_lo, int id_hi) {
+    int taken = 0;
+    int kept  = 0;
+    int i;
+    HttpResult tmp[HTTP_QUEUE_CAP];
+    pthread_mutex_lock(&g_lock);
+    for (i = 0; i < g_count; i++) {
+        if (taken < max && g_queue[i].id >= id_lo && g_queue[i].id <= id_hi) {
+            out[taken++] = g_queue[i];
+        } else {
+            tmp[kept++]  = g_queue[i];
+        }
+    }
+    if (taken > 0) {
+        memcpy(g_queue, tmp, (size_t)kept * sizeof(HttpResult));
+        g_count = kept;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return taken;
+}

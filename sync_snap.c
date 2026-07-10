@@ -151,7 +151,7 @@ static void ent_free_fields(SnapEnt *e)
 
 /* ---- snap_take ----------------------------------------------------------- */
 
-void snap_take(const Scene *s, Snap *out)
+sol_bool snap_take(const Scene *s, Snap *out)
 {
     sol_u32 i;
     int count;
@@ -178,14 +178,14 @@ void snap_take(const Scene *s, Snap *out)
     out->count = count;
     if (count == 0) {
         out->ents = NULL;
-        return;
+        return SOL_TRUE; /* legitimate empty-world case: no malloc needed */
     }
     out->ents = (SnapEnt *)malloc((size_t)count * sizeof(SnapEnt));
     if (!out->ents) {
-        /* malloc failed; set to empty snapshot and bail (safe OOM mode). */
-        out->ents = NULL;
+        /* malloc failed — leave out unmodified (count set above but ents NULL).
+           Return SOL_FALSE so callers skip the diff and shadow swap. */
         out->count = 0;
-        return;
+        return SOL_FALSE;
     }
 
     /* Second pass: fill. */
@@ -206,6 +206,7 @@ void snap_take(const Scene *s, Snap *out)
 
     /* Sort by nid for merge-walk in snap_diff. */
     qsort(out->ents, (size_t)out->count, sizeof(SnapEnt), cmp_ent);
+    return SOL_TRUE;
 }
 
 void snap_free(Snap *sn)

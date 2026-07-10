@@ -124,8 +124,16 @@ static void handle_push_result(SyncEngine *e, double now, SyncHttpResult *r)
     } else if (r->status == 401) {
         set_error(e, "401 signed out");
         e->state = SYNC_SIGNED_OUT;
+    } else if (r->status >= 400 && r->status <= 499) {
+        /* deterministic 4xx (not 401): server rejected the batch; retrying
+           the same batch forever would spin forever, so treat as SIGNED_OUT
+           (stop, surface error) — the user must re-auth or clear the journal. */
+        char msg[SYNC_ERR_CAP];
+        sprintf(msg, "push blocked (HTTP %d)", r->status);
+        set_error(e, msg);
+        e->state = SYNC_SIGNED_OUT;
     } else {
-        /* 0, 5xx, or other 4xx -> BACKOFF; journal kept */
+        /* 0 (transport error) or 5xx -> BACKOFF; journal kept */
         char msg[SYNC_ERR_CAP];
         sprintf(msg, "push status %d", r->status);
         set_error(e, msg);
