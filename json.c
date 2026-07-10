@@ -2,8 +2,9 @@
 
 #include "json.h"
 
-#include <stdlib.h>   /* malloc, calloc, realloc, free, strtod */
-#include <string.h>   /* strcmp, strncmp */
+#include <stdlib.h>   /* malloc, calloc, realloc, free, strtod, abort */
+#include <string.h>   /* strcmp, strncmp, strlen, memcpy */
+#include <stdio.h>    /* sprintf */
 
 /* ------------------------------------------------------------------ errors */
 static const char *g_err;
@@ -313,3 +314,122 @@ sol_bool json_bool(const JsonValue *v, sol_bool dflt) {
     if (!v || v->type != JSON_BOOL) return dflt;
     return v->u.boolean;
 }
+
+/* ---- writer (JsonW): a growable emit buffer with per-depth comma
+   discipline. Counterpart to the parser above; json_test.c proves the two
+   agree. Aborts on OOM — callers are the server and the sync journal, both
+   of which prefer death to silent truncation. */
+
+static void jw_grow(JsonW *w, size_t need) {
+    char *nb;
+    if (w->len + need + 1 <= w->cap) return;
+    while (w->cap < w->len + need + 1) w->cap *= 2;
+    nb = (char *)realloc(w->buf, w->cap);
+    if (!nb) abort();
+    w->buf = nb;
+}
+
+static void jw_puts(JsonW *w, const char *s) {
+    size_t n = strlen(s);
+    jw_grow(w, n);
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+    w->buf[w->len] = 0;
+}
+
+/* comma before a value/key if the current container already has one */
+static void jw_comma(JsonW *w) {
+    if (w->depth > 0 && w->count[w->depth - 1] > 0) jw_puts(w, ",");
+    if (w->depth > 0) w->count[w->depth - 1]++;
+}
+
+static void jw_value_end(JsonW *w) {
+    if (w->depth > 0) w->count[w->depth - 1]++;
+}
+
+void jw_init(JsonW *w) {
+    w->cap = 256; w->len = 0; w->depth = 0;
+    w->buf = (char *)malloc(w->cap);
+    if (!w->buf) abort();
+    w->buf[0] = 0;
+}
+
+void jw_free(JsonW *w) { free(w->buf); w->buf = NULL; w->len = w->cap = 0; }
+
+void jw_obj_open(JsonW *w) {
+    jw_comma(w);
+    jw_puts(w, "{");
+    if (w->depth < JW_DEPTH_MAX) w->count[w->depth] = 0;
+    w->depth++;
+}
+void jw_obj_close(JsonW *w) { w->depth--; jw_puts(w, "}"); }
+void jw_arr_open(JsonW *w) {
+    jw_comma(w);
+    jw_puts(w, "[");
+    if (w->depth < JW_DEPTH_MAX) w->count[w->depth] = 0;
+    w->depth++;
+}
+void jw_arr_close(JsonW *w) { w->depth--; jw_puts(w, "]"); }
+
+static void jw_escaped(JsonW *w, const char *s) {
+    const char *p;
+    char buf[8];
+    jw_puts(w, "\"");
+    for (p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        switch (c) {
+        case '"':  jw_puts(w, "\\\""); break;
+        case '\\': jw_puts(w, "\\\\"); break;
+        case '\n': jw_puts(w, "\\n");  break;
+        case '\r': jw_puts(w, "\\r");  break;
+        case '\t': jw_puts(w, "\\t");  break;
+        default:
+            if (c < 0x20) { sprintf(buf, "\\u%04x", (unsigned)c); jw_puts(w, buf); }
+            else { buf[0] = (char)c; buf[1] = 0; jw_puts(w, buf); }  /* UTF-8 passes through */
+        }
+    }
+    jw_puts(w, "\"");
+}
+
+void jw_key(JsonW *w, const char *key) {
+    jw_comma(w);
+    jw_escaped(w, key);
+    jw_puts(w, ":");
+    /* the value that follows must not re-comma: */
+    if (w->depth > 0) w->count[w->depth - 1] = -1;
+}
+
+void jw_str(JsonW *w, const char *s) { jw_comma(w); jw_escaped(w, s); jw_value_end(w); }
+
+void jw_num_long(JsonW *w, long v) {
+    char buf[32];
+    jw_comma(w);
+    sprintf(buf, "%ld", v);
+    jw_puts(w, buf);
+    jw_value_end(w);
+}
+
+void jw_num_double(JsonW *w, double v) {
+    char buf[40];
+    jw_comma(w);
+    sprintf(buf, "%.10g", v);
+    jw_puts(w, buf);
+    jw_value_end(w);
+}
+
+void jw_bool(JsonW *w, int b) {
+    jw_comma(w);
+    jw_puts(w, b ? "true" : "false");
+    jw_value_end(w);
+}
+void jw_null(JsonW *w) {
+    jw_comma(w);
+    jw_puts(w, "null");
+    jw_value_end(w);
+}
+void jw_raw(JsonW *w, const char *json) {
+    jw_comma(w);
+    jw_puts(w, json);
+    jw_value_end(w);
+}
+const char *jw_cstr(const JsonW *w) { return w->buf; }

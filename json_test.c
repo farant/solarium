@@ -11,6 +11,63 @@ static int g_fails = 0;
 
 static int streq(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 
+static int jw_check(const char *want, JsonW *w, const char *name) {
+    if (strcmp(jw_cstr(w), want) != 0) {
+        printf("FAIL %s\n  got  %s\n  want %s\n", name, jw_cstr(w), want);
+        return 0;
+    }
+    printf("ok   %s\n", name);
+    return 1;
+}
+
+static int test_writer(void) {
+    JsonW w;
+    int ok = 1;
+
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "a"); jw_num_long(&w, 42);
+    jw_key(&w, "b"); jw_str(&w, "hi \"there\"\n");
+    jw_key(&w, "c"); jw_arr_open(&w);
+    jw_num_double(&w, 1.5); jw_bool(&w, 1); jw_null(&w);
+    jw_arr_close(&w);
+    jw_obj_close(&w);
+    ok &= jw_check("{\"a\":42,\"b\":\"hi \\\"there\\\"\\n\",\"c\":[1.5,true,null]}",
+                   &w, "writer basic");
+    jw_free(&w);
+
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "raw"); jw_raw(&w, "{\"x\":1}");
+    jw_key(&w, "after"); jw_num_long(&w, 2);
+    jw_obj_close(&w);
+    ok &= jw_check("{\"raw\":{\"x\":1},\"after\":2}", &w, "writer raw splice");
+    jw_free(&w);
+
+    jw_init(&w);
+    jw_str(&w, "ctl:\x01 tab:\t back:\\");
+    ok &= jw_check("\"ctl:\\u0001 tab:\\t back:\\\\\"", &w, "writer escapes");
+    jw_free(&w);
+
+    /* what the writer emits, the parser must accept (roundtrip) */
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "n"); jw_num_double(&w, -0.25);
+    jw_key(&w, "s"); jw_str(&w, "solarium");
+    jw_obj_close(&w);
+    {
+        JsonValue *v = json_parse(jw_cstr(&w));
+        if (!v || json_number(json_member(v, "n"), 0) != -0.25
+               || strcmp(json_string(json_member(v, "s")), "solarium") != 0) {
+            printf("FAIL writer->parser roundtrip\n");
+            ok = 0;
+        } else printf("ok   writer->parser roundtrip\n");
+        json_free(v);
+    }
+    jw_free(&w);
+    return ok;
+}
+
 int main(void) {
     static const char *src =
         "{\n"
@@ -57,6 +114,8 @@ int main(void) {
         if (bad) json_free(bad);
         printf("error path: line %d: %s\n", json_last_error_line(), json_last_error());
     }
+
+    if (!test_writer()) return 1;
 
     if (g_fails) { printf("json_test: %d FAILURE(S)\n", g_fails); return 1; }
     printf("json_test: OK\n");

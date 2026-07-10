@@ -4,6 +4,7 @@
 #ifndef JSON_H
 #define JSON_H
 
+#include <stddef.h>   /* size_t */
 #include "sol_base.h"
 
 typedef enum {
@@ -37,5 +38,30 @@ sol_bool    json_bool  (const JsonValue *v, sol_bool dflt);
 
 const char *json_last_error(void);
 int         json_last_error_line(void);     /* 1-based */
+
+/* ---- writer (JsonW) */
+
+#define JW_DEPTH_MAX 32
+typedef struct {
+    char  *buf;              /* NUL-terminated, malloc'd */
+    size_t len, cap;
+    int    depth;
+    int    count[JW_DEPTH_MAX];   /* values emitted at each open container */
+} JsonW;
+
+void        jw_init(JsonW *w);            /* aborts on OOM (house server posture) */
+void        jw_free(JsonW *w);
+void        jw_obj_open(JsonW *w);        /* { */
+void        jw_obj_close(JsonW *w);       /* } */
+void        jw_arr_open(JsonW *w);        /* [ */
+void        jw_arr_close(JsonW *w);       /* ] */
+void        jw_key(JsonW *w, const char *key);      /* "key": (escaped) */
+void        jw_str(JsonW *w, const char *s);        /* "..." escaped */
+void        jw_num_long(JsonW *w, long v);
+void        jw_num_double(JsonW *w, double v);      /* %.10g */
+void        jw_bool(JsonW *w, int b);               /* true/false */
+void        jw_null(JsonW *w);
+void        jw_raw(JsonW *w, const char *json);     /* verbatim splice (pre-validated JSON) */
+const char *jw_cstr(const JsonW *w);                /* w->buf */
 
 #endif /* JSON_H */
