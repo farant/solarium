@@ -3,6 +3,7 @@
 #include <string.h>              /* strcmp — room-shell refs (item 7) */
 #include <math.h>                /* cosf — spot-light cone cosines (item 9a) */
 #include <time.h>                /* time — seeds the codex mint (P3 item 9) */
+#include <unistd.h>              /* getcwd — sync world-changed path */
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>          /* platform: window, input, time — not GL */
@@ -52,6 +53,10 @@
 #include "boardpage.h"           /* page slugs + board page-list (Board Pages) */
 #include "multiselect.h"         /* board multi-select set ops (Board Multi-Select) */
 #include "caret.h"               /* caret layout (pure; font glue = caret_build below) */
+#include "syncstore.h"           /* the ~/.solarium store (sync arc) */
+#include "sync_snap.h"           /* snapshot + diff (sync arc) */
+#include "sync.h"                /* the sync engine state machine (sync arc) */
+#include "platform_http.h"       /* async HTTP fire-and-poll (sync arc) */
 
 /* glb models come through the registry (P4 item 4 piece 3) — defined with
    the stores below; forward-declared because the import layer sits above
@@ -666,7 +671,25 @@ typedef struct AppState {
        the global registry, or a per-focus-mode table (map view). Set at open. */
     const Command *active_cmds;
     int            active_cmd_count;
+    /* ---- sync (server arc sub-project 2) ---- */
+    SyncStore   sync_store;
+    SyncEngine  sync;
+    Snap        sync_shadow;
+    char        sync_machine[NID_LEN + 1];
+    sol_bool    sync_store_ok;        /* ~/.solarium usable */
+    sol_bool    sync_engine_on;       /* engine constructed (world sync + token) */
+    sol_bool    sync_apply_active;    /* suppress the journal hook during remote apply */
+    char        sync_status_msg[256];
+    double      sync_status_until;    /* show msg until this time */
+    int         sync_signin_step;     /* 0 none, 1 awaiting user, 2 awaiting pass, 3 request in flight */
+    char        sync_signin_user[64];
+    int         sync_http_seq;        /* id space for non-engine requests (sign-in, worlds) */
 } AppState;
+
+/* sync seam: defined below near cmd_reload_scene; forward-declared so every
+   caller above the definition can call through the single seam */
+static sol_bool app_scene_save(AppState *st);
+static void     sync_world_changed(AppState *st);
 
 #define READER_IDLE      0
 #define READER_RISING    1
@@ -3135,7 +3158,7 @@ static sol_bool try_connect(AppState *st, sol_u32 hit) {
         return SOL_FALSE;
     }
     arrow_create(st, from->parent, src, hit);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("connected — the rel persists; the arrow is its picture\n");
     return SOL_TRUE;
 }
@@ -4978,7 +5001,7 @@ static void synth_book_save(AppState *st, sol_u32 root) {
                       (double)st->synth_params[app_synth_knob_param(i)]);
     }
     scene_meta_set(&st->scene, root, "synth", buf);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 
 /* a pick ray through the OS cursor (app-book mode frees the cursor; the normal
@@ -5225,7 +5248,7 @@ static void reader_close(AppState *st) {
     }
     if (st->reader_editable) {
         reader_save_pages(st);
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         reader_free_pages(st);
         st->reader_editable = SOL_FALSE;
     }
@@ -5551,8 +5574,68 @@ static void cmd_toggle_floorplan(AppState *st) {
    vanished files tombstone, returned files resurrect. Changes are real -> saved. */
 static void cmd_rescan_mirrors(AppState *st) {
     int total = rescan_mirrors(st);
-    if (total > 0) scene_save(&st->scene, "scene.stml");
+    if (total > 0) app_scene_save(st);
     printf("rescan: %d change(s)\n", total);
+}
+
+/* HttpResult and SyncHttpResult are layout-identical by construction; the
+   assert makes drift a compile error, the wrapper keeps the call well-typed. */
+typedef char http_result_size_check[sizeof(HttpResult) == sizeof(SyncHttpResult) ? 1 : -1];
+static int http_poll_wrap(SyncHttpResult *out, int max) {
+    return http_poll((HttpResult *)out, max);
+}
+
+/* After any world load/swap: reset the diff shadow (the no-phantom-deletes
+   rule), note the registry (duplicate detection), and (re)build the engine
+   when this world syncs and a token exists. */
+static void sync_world_changed(AppState *st) {
+    char url[SYNCSTORE_URL_CAP];
+    char tok[64];
+    char prev[SYNCSTORE_PATH_CAP];
+    char scene_path[SYNCSTORE_PATH_CAP];
+    snap_free(&st->sync_shadow);
+    snap_take(&st->scene, &st->sync_shadow);
+    st->sync_engine_on = SOL_FALSE;
+    if (!st->sync_store_ok || !st->scene.world_id[0]) return;
+    if (!getcwd(scene_path, sizeof scene_path - 16)) scene_path[0] = 0;
+    strcat(scene_path, "/scene.stml");
+    if (syncstore_registry_note(&st->sync_store, st->scene.world_id, scene_path,
+                                prev, sizeof prev)
+        && prev[0] && strcmp(prev, scene_path) != 0) {
+        sprintf(st->sync_status_msg, "world seen at another path — same world syncs "
+                "together; use Fork world to split");
+        st->sync_status_until = glfwGetTime() + 8.0;
+    }
+    if (st->scene.world_sync
+        && syncstore_token_load(&st->sync_store, url, sizeof url, tok, sizeof tok)) {
+        SyncTransport t;
+        t.request = http_request;
+        t.poll = http_poll_wrap;   /* thin wrapper — no function-pointer cast */
+        sync_init(&st->sync, t, &st->sync_store, st->scene.world_id, url, tok);
+        st->sync_engine_on = SOL_TRUE;
+    }
+}
+
+/* THE SYNC SEAM (spec §6): every discrete mutation saves through here. On a
+   sync-enabled world, diff the synced subset against the shadow and journal
+   the ops — unless a remote apply is running (its changes must never
+   re-journal; spec §8). */
+static sol_bool app_scene_save(AppState *st) {
+    sol_bool ok = scene_save(&st->scene, "scene.stml");
+    if (ok && !st->sync_apply_active && st->scene.world_sync && st->sync_store_ok) {
+        Snap now_snap;
+        SnapOps ops;
+        int i;
+        snap_take(&st->scene, &now_snap);
+        snap_diff(&st->sync_shadow, &now_snap, &ops);
+        for (i = 0; i < ops.count; i++)
+            syncstore_journal_append(&st->sync_store, st->scene.world_id, ops.lines[i]);
+        if (ops.count > 0 && st->sync_engine_on) sync_wake(&st->sync);
+        snap_ops_free(&ops);
+        snap_free(&st->sync_shadow);
+        st->sync_shadow = now_snap;
+    }
+    return ok;
 }
 
 /* L reverts to the palace on disk mid-session (the manual "reload my save" key) */
@@ -5589,7 +5672,7 @@ static void cmd_mint_whiteboard(AppState *st) {
                    st->scene.active_ws[0] ? st->scene.active_ws : "home");
     scene_resolve_meshes(&st->scene);
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("board #%u spawned — drag cards onto it\n", (unsigned)h);
 }
 
@@ -5665,7 +5748,7 @@ static void cmd_mint_codex(AppState *st) {
     }
     scene_resolve_meshes(&st->scene);
     st->selected_handle = anchor;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("codex minted: %.0fx%.0fmm, %d bands, %s spine%s\n",
            (double)(p[0] * 1000.0f), (double)(p[1] * 1000.0f), (int)p[6],
            p[5] > 0.7f ? "round" : "shallow",
@@ -5841,7 +5924,7 @@ static void cycle_page(AppState *st, int dir) {
         if (strcmp(pages[i], active) == 0) { cur = i; break; }
     ni = (cur + dir + np) % np;
     scene_meta_set(&st->scene, board, "active_page", pages[ni]);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 
 /* Shift+Right in board view: create a fresh page (/page-N, the next free
@@ -5867,7 +5950,7 @@ static void board_new_page(AppState *st) {
     for (i = 0; i < st->sel_count; i++)           /* move the selection, layout kept */
         scene_meta_set(&st->scene, st->sel[i], "page", slug);
     scene_meta_set(&st->scene, board, "active_page", slug);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("new page %s%s\n", slug, st->sel_count ? " (moved selection)" : "");
 }
 
@@ -5984,7 +6067,7 @@ static void create_folder_from_name(AppState *st, const char *typed) {
         (void)add_folder(st, board, target, src_buf, back_local);
     st->folder_place_has = SOL_FALSE;
     board_page_register(st, board, target);   /* a folder-linked page persists + orders */
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("folder %s -> %s%s\n", src_buf, target,
            exists ? " (link to existing)" : " (new page)");
 }
@@ -5999,7 +6082,7 @@ static void cmd_mint_synth(AppState *st) {
     if (h != 0) {
         scene_meta_set(&st->scene, h, "name", "synth book");
         scene_meta_set(&st->scene, h, "app", "synth");
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         printf("synth book minted - read it (look at it, press R) to open the synth\n");
     }
 }
@@ -6062,7 +6145,7 @@ static void cmd_paste_cut(AppState *st) {
         card_move_to_page(st, st->cut[i], board, page);
     st->cut_count = 0;                        /* consume the cut: cards un-dim */
     sel_clear(st);                            /* nothing selected after a paste */
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("pasted %d card(s) to %s\n", n, page);
 }
 
@@ -6106,7 +6189,7 @@ static void cmd_toggle_campus(AppState *st) {
     const char *cur    = scene_meta_get(&st->scene, anchor, "campus");
     int         on     = !(cur && strcmp(cur, "1") == 0);
     scene_meta_set(&st->scene, anchor, "campus", on ? "1" : "0");
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     world_rebuild(st);                                  /* re-derive incl. campus_rebuild */
     printf("campus %s for world '%s'\n", on ? "on" : "off", wsname);
 }
@@ -6218,7 +6301,7 @@ static void cmd_mint_island(AppState *st) {
     meadow_rebuild(st);                  /* a new island, new grass */
     forest_rebuild(st);                  /* and its forest */
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("%s rises: %.0fx%.0fm, relief %.1fm, seed %d%s\n",
            isle[ni], (double)p[0], (double)p[1], (double)p[3],
            (int)p[4], pos.y > 0.05f ? " (floating)" : "");
@@ -6286,7 +6369,7 @@ static void cmd_mint_church(AppState *st) {
         }
         scene_resolve_meshes(&st->scene);
         collide_rebuild(&st->colliders, &st->scene);
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         printf(nr > 0.0f
                    ? "the church decays: ruin %.1f\n"
                    : "the church stands whole again\n", nr);
@@ -6402,7 +6485,7 @@ static void cmd_mint_church(AppState *st) {
         }
         scene_resolve_meshes(&st->scene);
         collide_rebuild(&st->colliders, &st->scene);
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         printf("a church rises on the island (datum %.2f%s)\n",
                datum, cp.swapped ? ", turned to the long axis" : "");
     }
@@ -6465,7 +6548,7 @@ static void cmd_mint_lantern(AppState *st) {
     }
     scene_resolve_meshes(&st->scene);
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("a lantern is lit — drag it; the light goes along\n");
 }
 
@@ -6507,7 +6590,7 @@ static void cmd_mint_pond(AppState *st) {
     mint_tag_ws(st, h);                          /* land in the active world */
     scene_resolve_meshes(&st->scene);
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("a pond fills the hollow (surface %.2f)\n", ctr.y);
 }
 
@@ -6544,7 +6627,7 @@ static void cmd_mint_dust(AppState *st) {
     }
     scene_resolve_meshes(&st->scene);
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("dust hangs in the air — drag the little block to move the shaft\n");
 }
 
@@ -6577,7 +6660,7 @@ static void cmd_mint_fox(AppState *st) {
                                   the line + L and it stands its
                                   ground */
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("a fox arrives — it has somewhere to be\n");
 }
 
@@ -6804,7 +6887,7 @@ static void inventory_commit(AppState *st) {
     bvh_refresh(st);
     arrows_rebuild(st);
     connections_rebuild(st);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 
 /* Stow the carried item: re-parent it under the bag anchor and drop the carry
@@ -6936,7 +7019,7 @@ static void cmd_carry_toggle(AppState *st) {
                         printf("opened '%s' as a room\n", cname ? cname : "?");
                     }
                 }
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
             } else if (st->picture_aim && st->picture_target != 0 &&
                        scene_get(&st->scene, st->picture_target) != 0) {
                 const char *path   = o->content;      /* heap ptr survives scene_add */
@@ -6956,7 +7039,7 @@ static void cmd_carry_toggle(AppState *st) {
                         ao->pos.y += (defh - ph) * 0.5f;
                     }
                 }
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("hung a picture\n");
             } else if (st->file_aim && st->file_target != 0 &&
                        scene_get(&st->scene, st->file_target) != 0) {
@@ -6980,7 +7063,7 @@ static void cmd_carry_toggle(AppState *st) {
                 }
                 scene_resolve_meshes(&st->scene);
                 apply_kind_materials(&st->scene);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 st->selected_handle = 0;              /* deselect: a placed item drops its
                                                          highlight, so it reads as PLACED,
                                                          not still being preview-hovered */
@@ -6997,7 +7080,7 @@ static void cmd_carry_toggle(AppState *st) {
                                                      cco->mesh_param_count, "h");
                 }
                 o->pos = scene_world_to_local(&st->scene, o->parent, w);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
             }
         }
         st->carried     = 0;
@@ -7881,7 +7964,7 @@ static void create_root_from_path(AppState *st, const char *path) {
     apply_kind_materials(&st->scene);
     connections_rebuild(st);
     collide_rebuild(&st->colliders, &st->scene);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 
     if (changed < 0)
         printf("new root: couldn't open '%s' (empty room created)\n", path);
@@ -7909,7 +7992,7 @@ static void place_set_label(AppState *st, const char *label) {
     if (st->place_label_target != 0 && label && label[0])
         scene_meta_set(&st->scene, st->place_label_target, "label", label);
     st->place_label_target = 0;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 
 /* drop the previewed furniture as a real object, tagged into the active
@@ -7934,7 +8017,7 @@ static void place_confirm(AppState *st) {
         st->place_label_target = h;
         palette_prompt(&st->palette, "bookshelf label", place_set_label);
     } else {
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
     }
     printf("placed %s\n", kind);
 }
@@ -7982,7 +8065,7 @@ static void create_workspace_from_name(AppState *st, const char *name) {
     apply_kind_materials(&st->scene);
     connections_rebuild(st);
     collide_rebuild(&st->colliders, &st->scene);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("new workspace '%s' — step through the gate\n", name);
 }
 
@@ -8017,7 +8100,7 @@ static void portal_to_named(AppState *st, const char *name) {
     apply_kind_materials(&st->scene);
     connections_rebuild(st);
     collide_rebuild(&st->colliders, &st->scene);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("portal to '%s' opened\n", name);
 }
 
@@ -8114,7 +8197,7 @@ static void cmd_add_room(AppState *st) {
     connections_rebuild(st);
     collide_rebuild(&st->colliders, &st->scene);
     bvh_refresh(st);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("added a free room\n");
 }
 
@@ -8251,7 +8334,7 @@ static void cmd_place_window(AppState *st) {
         scene_resolve_meshes(s);
         room_rebuild_one(st, best_room);
         st->selected_handle = h;
-        scene_save(s, "scene.stml");
+        app_scene_save(st);
         printf("placed window on wall %d\n", best_wall);
     }
 }
@@ -8465,6 +8548,131 @@ static void window_set_style(AppState *st, sol_u32 win, int style) {
     scene_resolve_meshes(s);
 }
 
+/* ---- sync palette callbacks ---- */
+static void sync_signin_pass_cb(AppState *st, const char *pass);
+
+static void sync_signin_user_cb(AppState *st, const char *line) {
+    if (!line || !line[0]) return;
+    strncpy(st->sync_signin_user, line, sizeof st->sync_signin_user - 1);
+    st->sync_signin_user[sizeof st->sync_signin_user - 1] = '\0';
+    st->sync_signin_step = 1;
+    palette_prompt(&st->palette, "sync password", sync_signin_pass_cb);
+}
+
+static void sync_signin_pass_cb(AppState *st, const char *pass) {
+    JsonW w;
+    const char *env;
+    char url[SYNCSTORE_URL_CAP];
+    char req_url[SYNCSTORE_URL_CAP + 32];
+    if (!pass || !pass[0]) { st->sync_signin_step = 0; return; }
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "user");    jw_str(&w, st->sync_signin_user);
+    jw_key(&w, "pass");    jw_str(&w, pass);
+    jw_key(&w, "machine"); jw_str(&w, st->sync_machine);
+    jw_key(&w, "name");    jw_str(&w, "solarium");
+    jw_obj_close(&w);
+    env = getenv("SOLARIUM_SYNC_URL");
+    if (!env) env = "http://127.0.0.1:8080";
+    strncpy(url, env, sizeof url - 1); url[sizeof url - 1] = '\0';
+    sprintf(req_url, "%s/auth/device", url);
+    st->sync_http_seq++;
+    http_request(st->sync_http_seq, req_url, (const char *)0, w.buf);
+    jw_free(&w);
+    st->sync_signin_step = 3;
+    sprintf(st->sync_status_msg, "sign-in request sent...");
+    st->sync_status_until = glfwGetTime() + 15.0;
+}
+
+static void cmd_sync_signin(AppState *st) {
+    if (st->sync_signin_step == 0)
+        palette_prompt(&st->palette, "sync username", sync_signin_user_cb);
+}
+static sol_bool can_sync_signin(AppState *st) {
+    return (sol_bool)(st->sync_store_ok);
+}
+
+static void cmd_sync_world(AppState *st) {
+    JsonW w;
+    char url[SYNCSTORE_URL_CAP];
+    char tok[64];
+    char req_url[SYNCSTORE_URL_CAP + 32];
+    if (!syncstore_token_load(&st->sync_store, url, sizeof url, tok, sizeof tok)) return;
+    sprintf(req_url, "%s/worlds", url);
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "world_id"); jw_str(&w, st->scene.world_id);
+    jw_key(&w, "name");     jw_str(&w, st->scene.world_name[0] ? st->scene.world_name : "untitled");
+    jw_obj_close(&w);
+    st->sync_http_seq++;
+    http_request(st->sync_http_seq, req_url, tok, w.buf);
+    jw_free(&w);
+    st->scene.world_sync = SOL_TRUE;
+    app_scene_save(st);
+    sync_world_changed(st);
+    sprintf(st->sync_status_msg, "world syncing");
+    st->sync_status_until = glfwGetTime() + 6.0;
+}
+static sol_bool can_sync_world(AppState *st) {
+    char url[SYNCSTORE_URL_CAP];
+    char tok[64];
+    return (sol_bool)(!st->scene.world_sync
+        && syncstore_token_load(&st->sync_store, url, sizeof url, tok, sizeof tok));
+}
+
+static void cmd_sync_status(AppState *st) {
+    char buf[256];
+    if (!st->sync_engine_on) {
+        sprintf(st->sync_status_msg, "sync: off");
+    } else {
+        sync_status(&st->sync, glfwGetTime(), buf, sizeof buf);
+        strncpy(st->sync_status_msg, buf, sizeof st->sync_status_msg - 1);
+        st->sync_status_msg[sizeof st->sync_status_msg - 1] = '\0';
+    }
+    st->sync_status_until = glfwGetTime() + 8.0;
+}
+
+static void cmd_sync_signout(AppState *st) {
+    syncstore_token_clear(&st->sync_store);
+    st->sync_engine_on = SOL_FALSE;
+    sprintf(st->sync_status_msg, "signed out");
+    st->sync_status_until = glfwGetTime() + 4.0;
+}
+static sol_bool can_sync_signout(AppState *st) {
+    char url[SYNCSTORE_URL_CAP];
+    char tok[64];
+    return (sol_bool)syncstore_token_load(&st->sync_store, url, sizeof url, tok, sizeof tok);
+}
+
+static void cmd_sync_push(AppState *st) {
+    if (st->sync_engine_on) {
+        sync_wake(&st->sync);
+        sprintf(st->sync_status_msg, "push requested");
+        st->sync_status_until = glfwGetTime() + 3.0;
+    }
+}
+static sol_bool can_sync_push(AppState *st) {
+    return (sol_bool)(st->sync_engine_on);
+}
+
+/* Fork world: mint a NEW world_id so this file becomes its own world — the
+   old world's journal/cursor stay untouched, the new id starts clean (spec
+   §2 same-machine duplicate resolution). */
+static void cmd_sync_fork(AppState *st) {
+    nid_generate(st->scene.world_id);
+    if (st->sync_store_ok) {
+        syncstore_journal_clear(&st->sync_store, st->scene.world_id);
+        syncstore_cursor_save(&st->sync_store, st->scene.world_id, 0);
+    }
+    app_scene_save(st);
+    sync_world_changed(st);
+    sprintf(st->sync_status_msg, "forked — this file is now its own world");
+    st->sync_status_until = glfwGetTime() + 6.0;
+}
+static sol_bool can_sync_fork(AppState *st) {
+    return (sol_bool)(st->scene.world_id[0] != '\0');
+}
+
 /* Note: 'N' (note card) and 'Z' (abbey) stay inline, not in the registry:
    N's body needs the GLFW window (pick_ray for cursor placement); Z is a
    fixed-parameter scene compositor, not a generic mint. */
@@ -8508,7 +8716,13 @@ static Command g_commands[] = {
     { "Disconnect selected",         NULL, 0,          cmd_disconnect,        can_disconnect,        SOL_FALSE },
     { "Add room",                    NULL, 0,          cmd_add_room,          NULL,                  SOL_FALSE },
     { "Toggle stats card",           NULL, 0,          cmd_toggle_hud,        NULL,                  SOL_FALSE },
-    { "Campus mode",                 NULL, 0,          cmd_toggle_campus,     NULL,                  SOL_FALSE }
+    { "Campus mode",                 NULL, 0,          cmd_toggle_campus,     NULL,                  SOL_FALSE },
+    { "Sync sign in",                NULL, 0,          cmd_sync_signin,       can_sync_signin,       SOL_FALSE },
+    { "Sync this world",             NULL, 0,          cmd_sync_world,        can_sync_world,        SOL_FALSE },
+    { "Sync status",                 NULL, 0,          cmd_sync_status,       NULL,                  SOL_FALSE },
+    { "Sync sign out",               NULL, 0,          cmd_sync_signout,      can_sync_signout,      SOL_FALSE },
+    { "Sync push now",               NULL, 0,          cmd_sync_push,         can_sync_push,         SOL_FALSE },
+    { "Fork world",                  NULL, 0,          cmd_sync_fork,         can_sync_fork,         SOL_FALSE }
 };
 
 #define G_COMMAND_COUNT ((int)(sizeof g_commands / sizeof g_commands[0]))
@@ -8577,7 +8791,7 @@ static void editor_delete_footprint(AppState *st, sol_u32 footprint) {
     connections_rebuild(st);
     collide_rebuild(&st->colliders, &st->scene);
     bvh_refresh(st);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("deleted %s\n", is_terrain ? "an island" : "a room");
 }
 
@@ -8631,7 +8845,7 @@ static sol_u32 spawn_note(AppState *st, GLFWwindow *w) {
     scene_resolve_meshes(&st->scene);
     apply_kind_materials(&st->scene);
     st->selected_handle = h;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("note #%u spawned%s\n", (unsigned)h, board ? " on the board" : "");
     return h;
 }
@@ -8725,7 +8939,7 @@ static void cmd_paste_image(AppState *st, GLFWwindow *w) {
         }
     }
     st->selected_handle = a;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("pasted image -> %s\n", path);
 }
 
@@ -9059,7 +9273,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                         scene_meta_set(&st->scene, ph, "name", "");
                         resolve_pin(&st->scene, ph, u0, v0, u1, v1, mw, mh);
                         st->selected_handle = ph;
-                        scene_save(&st->scene, "scene.stml");
+                        app_scene_save(st);
                     }
                 }
             } else if (fp) {
@@ -9085,7 +9299,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                         if (link && link[0]) {
                             scene_meta_set(&st->scene, st->board_view, "active_page", link);
                             st->selected_handle = 0;
-                            scene_save(&st->scene, "scene.stml");
+                            app_scene_save(st);
                         }
                     } else if (so && so->kind == KIND_NOTE) {
                         note_edit_begin(st, st->selected_handle);   /* focus only — no word-select */
@@ -9612,7 +9826,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     room_rebuild_one(st, wroom);
                     scene_resolve_meshes(&st->scene);            /* build the resized fill child */
                 }
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 st->resize_board = 0;
             } else if (st->move_board != 0) {           /* finished a picture/window slide */
                 SceneObject *mo    = scene_get(&st->scene, st->move_board);
@@ -9631,7 +9845,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 }
                 if (wroom != 0) room_rebuild_one(st, wroom);  /* the hole follows the window */
                 st->drop_target_handle = 0;
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 st->move_board = 0;
             } else if (st->group_drag) {                /* finished a group move/file */
                 sol_u32     tgt  = st->drop_target_handle;
@@ -9653,7 +9867,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 }                                       /* else: a plain group move, positions kept */
                 st->group_drag = SOL_FALSE;
                 arrows_rebuild(st);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
             } else if (st->drag_handle != 0 && st->drag_moved) {
                 SceneObject *o = scene_get(&st->scene, st->drag_handle);
                 sol_bool filed = SOL_FALSE;
@@ -9665,7 +9879,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     if (o && is_fileable_card(&st->scene, st->drag_handle) &&
                         link && link[0]) {
                         scene_meta_set(&st->scene, st->drag_handle, "page", link);
-                        scene_save(&st->scene, "scene.stml");
+                        app_scene_save(st);
                         printf("filed #%u onto %s\n",
                                (unsigned)st->drag_handle, link);
                         filed = SOL_TRUE;            /* skip the ordinary placement save */
@@ -9736,7 +9950,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 }
                 board_card_tag_page(st, st->drag_handle);   /* a card dropped on a
                                                 board joins the page you're viewing */
-                if (scene_save(&st->scene, "scene.stml"))
+                if (app_scene_save(st))
                     printf("placed #%u at (%.2f, %.2f, %.2f) — saved\n",
                            (unsigned)st->drag_handle,
                            o ? (double)o->pos.x : 0.0,
@@ -9877,7 +10091,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
         }
         connections_rebuild(st);
         collide_rebuild(&st->colliders, &st->scene);
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         st->editor.commit = SOL_FALSE;
         st->editor.dirty  = SOL_FALSE;
     } else if (st->editor.dirty) {
@@ -9910,7 +10124,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     if (a != 0) {
                         scene_resolve_meshes(&st->scene);
                         apply_kind_materials(&st->scene);
-                        scene_save(&st->scene, "scene.stml");
+                        app_scene_save(st);
                         printf("gathered '%s' into %s\n", nm,
                                object_label(&st->scene, ws, wbuf));
                     }
@@ -10316,7 +10530,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
             forest_rebuild(st);                /* the hill grows its forest too */
             meadow_rebuild(st);                /* the hill grows its grass —
                                                   and through the roofless bays */
-            scene_save(&st->scene, "scene.stml");
+            app_scene_save(st);
             hdr_reload(st, "rogland_clear_night_4k.hdr");  /* dusk falls */
             st->night = SOL_TRUE;                          /* so ` flips to day next (P8 item 9) */
             printf("the abbey rises on its hill (datum %.2f) — night falls\n",
@@ -10338,7 +10552,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
             sel_clear(st);
             for (i = 0; i < n; i++) delete_board_card(st, doomed[i]);
             arrows_rebuild(st);
-            scene_save(&st->scene, "scene.stml");
+            app_scene_save(st);
             printf("deleted %d cards\n", n);
         } else if (bs_now && !st->bs_was_down && st->selected_handle != 0) {
             SceneObject *o = scene_get(&st->scene, st->selected_handle);
@@ -10352,12 +10566,12 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 scene_remove(&st->scene, st->selected_handle);
                 st->selected_handle = 0;
                 arrows_rebuild(st);            /* edges to the dead card go dormant */
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
             } else if (o && object_is_arrow(&st->scene, st->selected_handle)) {
                 mesh_destroy(&o->mesh);        /* derived GPU buffers, freed now */
                 scene_remove(&st->scene, st->selected_handle);
                 st->selected_handle = 0;
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("removed arrow — the connection is gone\n");
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "map") == 0) {
@@ -10389,7 +10603,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     }
                 }
                 scene_remove(&st->scene, doomed);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted map #%u\n", (unsigned)doomed);
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "pin") == 0) {
@@ -10400,7 +10614,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 mesh_destroy(&o->mesh);
                 st->selected_handle = 0;
                 scene_remove(&st->scene, doomed);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted pin #%u\n", (unsigned)doomed);
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "picture") == 0) {
@@ -10416,7 +10630,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 if (st->resize_board == doomed) st->resize_board = 0;
                 if (st->move_board   == doomed) st->move_board   = 0;
                 scene_remove(&st->scene, doomed);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted picture #%u\n", (unsigned)doomed);
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "pond") == 0) {
@@ -10431,7 +10645,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     asset_release(&g_mesh_assets, akey);
                 st->selected_handle = 0;
                 scene_remove(&st->scene, doomed);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted pond #%u\n", (unsigned)doomed);
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "window") == 0) {
@@ -10449,7 +10663,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 for (i = 0; i < nk; i++) delete_board_card(st, kids[i]);
                 delete_board_card(st, doomed);
                 room_rebuild_one(st, room);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted window #%u\n", (unsigned)doomed);
             } else if (o && o->mesh_ref != NULL &&
                        strcmp(o->mesh_ref, "folderbook") == 0) {
@@ -10466,7 +10680,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 if (st->drag_handle        == doomed) st->drag_handle        = 0;
                 if (st->drop_target_handle == doomed) st->drop_target_handle = 0;
                 scene_remove(&st->scene, doomed);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted folder #%u - its page survives\n", (unsigned)doomed);
             } else if (o && o->kind == KIND_NOTE) {
                 /* a selected note (not in edit mode — read_input returns above
@@ -10484,7 +10698,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                 if (st->drag_handle  == doomed) st->drag_handle  = 0;
                 scene_remove(&st->scene, doomed);
                 arrows_rebuild(st);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("deleted note #%u\n", (unsigned)doomed);
             }
         }
@@ -10572,7 +10786,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                     if (cur && strcmp(WINDOW_GLASS[i].name, cur) == 0) { idx = i; break; }
                 idx = (idx + (up ? 1 : WINDOW_GLASS_N - 1)) % WINDOW_GLASS_N;
                 window_set_glass(st, st->selected_handle, WINDOW_GLASS[idx].name);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("window glass: %s\n", WINDOW_GLASS[idx].name);
             }
             st->win_color_was = now;
@@ -10597,7 +10811,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
                                     so->mesh_param_count, "style") + 0.5f) : 0;
                 idx = (idx + (right ? 1 : WINDOW_STYLE_N - 1)) % WINDOW_STYLE_N;
                 window_set_style(st, st->selected_handle, idx);
-                scene_save(&st->scene, "scene.stml");
+                app_scene_save(st);
                 printf("window style: %s\n", WINDOW_STYLE_NAME[idx]);
             }
             st->win_style_was = now;
@@ -10636,7 +10850,7 @@ static void read_input(GLFWwindow *w, CameraInput *in, double dt, AppState *st) 
         }
         if (!ts_now && st->textsize_was_down) {              /* released: persist once */
             SceneObject *o = scene_get(&st->scene, st->selected_handle);
-            if (o && o->kind == KIND_NOTE) scene_save(&st->scene, "scene.stml");
+            if (o && o->kind == KIND_NOTE) app_scene_save(st);
         }
         st->textsize_was_down = ts_now;
     }
@@ -11447,7 +11661,7 @@ static void place_map_from_coords(AppState *st, const char *s) {
     if (lon < -180.0) lon = -180.0; if (lon > 180.0) lon = 180.0;
     if (z < 0) z = 0; if (z > MAP_ZMAX) z = MAP_ZMAX;
     spawn_map_board(st, lat, lon, z, style);
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("placed map @ %.4f,%.4f z%d\n", lat, lon, z);
 }
 
@@ -11656,7 +11870,7 @@ static void portal_travel(AppState *st, sol_u32 g) {
     sol_u32     ret;
     vec3        pos; float yaw;
     if (!target || !retid) return;
-    scene_save(&st->scene, "scene.stml");           /* persist the world you leave */
+    app_scene_save(st);           /* persist the world you leave */
     strncpy(st->scene.active_ws, target, SOL_WS_NAME_CAP - 1);  /* fixed buffer: */
     st->scene.active_ws[SOL_WS_NAME_CAP - 1] = '\0';            /* a hand-edited overlong name can't overflow */
     world_rebuild(st);
@@ -11762,6 +11976,7 @@ static sol_bool load_palace(AppState *st) {
     folderbook_materialize(&st->scene);           /* re-apply the leather covers */
     st->routes_last_t = 0.0;   /* fresh world: re-solve doorway-label routes next frame */
     bind_runtime_handles(st);
+    sync_world_changed(st);   /* reset shadow + maybe (re)start engine */
     adopt_legacy_motion(st);         /* pre-component saves get their dance back */
     {
         SceneObject *p = scene_get(&st->scene, st->page_handle);
@@ -11769,7 +11984,7 @@ static sol_bool load_palace(AppState *st) {
     }
     changes = rescan_mirrors(st);
     if (changes > 0) {
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         printf("reconciled on load: %d change(s)\n", changes);
     }
     return SOL_TRUE;   /* active_ws already restored above, before the derives */
@@ -11827,7 +12042,7 @@ static void populate_home_scene(AppState *state) {
         if (probe) {
             fclose(probe);
             printf("scene.stml exists but did not load — NOT overwriting it\n");
-        } else if (scene_save(&state->scene, "scene.stml")) {
+        } else if (app_scene_save(state)) {
             printf("saved home scene -> scene.stml\n");
         }
     }
@@ -12466,7 +12681,7 @@ static void adopt_legacy_motion(AppState *st) {
         adopted++;
     }
     if (adopted > 0) {
-        scene_save(&st->scene, "scene.stml");
+        app_scene_save(st);
         printf("adopted legacy motion: %d object(s) now carry their dance as data\n",
                adopted);
     }
@@ -13438,7 +13653,7 @@ static int places_run(AppState *st, const char *ref, int cmd) {
     style = scene_meta_get(&st->scene, h, "basemap");
     spawn_map_board(st, slat ? atof(slat) : 0.0, slon ? atof(slon) : 0.0,
                     szoom ? atoi(szoom) : 0, style ? style : "relief");
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     return 0;
 }
 
@@ -13524,7 +13739,7 @@ static void add_pin_to_map(AppState *st, sol_u32 map, double lat, double lon,
     if (map_window_of(&st->scene, map, &u0, &v0, &u1, &v1, &mw, &mh))
         resolve_pin(&st->scene, ph, u0, v0, u1, v1, mw, mh);
     st->selected_handle = ph;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 
 /* "+ New place" form submit: vals = {lat, lon, label}. Save a new reusable Place
@@ -13624,7 +13839,7 @@ static void rename_pin_cb(AppState *st, const char *line) {
     SceneObject *o = scene_get(&st->scene, st->selected_handle);
     if (!o || !o->mesh_ref || strcmp(o->mesh_ref, "pin") != 0) return;
     scene_meta_set(&st->scene, st->selected_handle, "name", line ? line : "");
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
 }
 static void cmd_rename_pin(AppState *st) {
     palette_prompt(&st->palette, "pin name", rename_pin_cb);
@@ -15988,6 +16203,14 @@ static void render(AppState *state) {
                  state->fb_width, state->fb_height);
     if (state->browser_open) browser_draw_overlay(state, state->fb_width, state->fb_height);
     editor_draw_overlay(state);
+    if (state->sync_status_until > 0.0 && glfwGetTime() < state->sync_status_until
+            && state->ui_font) {
+        float us = (float)state->fb_height / 1080.0f;
+        float ts = 0.38f * us;
+        float base = (float)state->fb_height - 80.0f * us + font_ascent(state->ui_font) * ts;
+        ui_text(state->ui_font, state->sync_status_msg, 20.0f * us, base, ts,
+                0.70f, 0.95f, 0.70f, 1.0f);
+    }
     ui_end();
     yardstick_ms(&state->t_overlay, glfwGetTime() - rt3);   /* the 2D overlay/HUD slice */
 }
@@ -16169,7 +16392,7 @@ static void note_edit_end(AppState *st) {
     st->click_seq = 0;          /* blur is a mode change: start the click sequence fresh */
     scene_meta_set(&st->scene, st->edit_handle, "text", st->edit_buf);
     st->edit_handle = 0;
-    scene_save(&st->scene, "scene.stml");
+    app_scene_save(st);
     printf("note saved\n");
 }
 
@@ -16573,6 +16796,52 @@ static void on_key(GLFWwindow *window, int key, int scancode, int action, int mo
     }
 }
 
+/* Task 11 stub: apply lands in Task 12. */
+static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
+    AppState *st = (AppState *)ctx;
+    (void)events_json;
+    sprintf(st->sync_status_msg, "apply lands in Task 12");
+    st->sync_status_until = glfwGetTime() + 3.0;
+    return SOL_FALSE;
+}
+
+/* Per-frame: drain http_poll results for the sign-in sequence. */
+static void sync_signin_poll(AppState *st) {
+    HttpResult results[4];
+    HttpResult *r;
+    int i, n;
+    if (st->sync_signin_step != 3) return;
+    n = http_poll(results, 4);
+    for (i = 0; i < n; i++) {
+        r = &results[i];
+        if (r->id != st->sync_http_seq) { free(r->body); continue; }
+        st->sync_signin_step = 0;
+        if (r->status == 200) {
+            JsonValue *root;
+            const char *tok;
+            const char *env;
+            char url[SYNCSTORE_URL_CAP];
+            root = json_parse(r->body);
+            tok = json_string(json_member(root, "token"));
+            env = getenv("SOLARIUM_SYNC_URL");
+            if (!env) env = "http://127.0.0.1:8080";
+            strncpy(url, env, sizeof url - 1);
+            url[sizeof url - 1] = '\0';
+            if (tok && tok[0]) {
+                syncstore_token_save(&st->sync_store, url, tok);
+                sprintf(st->sync_status_msg, "signed in");
+            } else {
+                sprintf(st->sync_status_msg, "sign-in: no token in response");
+            }
+            json_free(root);
+        } else {
+            sprintf(st->sync_status_msg, "sign-in failed (HTTP %d)", r->status);
+        }
+        st->sync_status_until = glfwGetTime() + 6.0;
+        free(r->body);
+    }
+}
+
 int main(void) {
     GLFWwindow *window;
     AppState state = {0};
@@ -16697,6 +16966,16 @@ int main(void) {
         scene_free(&check);
     }
 #endif
+
+    {   /* sync bootstrap: machine identity + store; engine only if this
+           world opted in and a token exists */
+        char base[SYNCSTORE_PATH_CAP];
+        sprintf(base, "%s/.solarium", fs_home_dir());
+        state.sync_store_ok = syncstore_init(&state.sync_store, base)
+                           && syncstore_machine(&state.sync_store, state.sync_machine);
+        http_init();
+        sync_world_changed(&state);   /* shadow + registry + maybe engine */
+    }
 
     if (!ui_init()) {                     /* the 2D overlay (P3 item 2) */
         fprintf(stderr, "ui_init failed\n");
@@ -16838,6 +17117,9 @@ int main(void) {
                                                          culling reads them next */
         ornament_sync(&state);                        /* balustrades' copies follow
                                                          their params (P6 item 10) */
+        if (state.sync_engine_on)
+            sync_tick(&state.sync, now, sync_apply_events_cb, &state);
+        sync_signin_poll(&state);
         yardstick_ms(&state.t_update, glfwGetTime() - y1);
         render(&state);
 
