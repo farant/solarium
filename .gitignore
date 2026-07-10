@@ -71,3 +71,5 @@ vendor/*.o
 /srv_itest.db*
 /srv_itest.cookies
 /solsrv.db*
+/syncstore_test
+syncstore_test_dir/

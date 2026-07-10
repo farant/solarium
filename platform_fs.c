@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static int entry_cmp(const void *a, const void *b) {
     return strcmp(((const FsEntry *)a)->name, ((const FsEntry *)b)->name);
@@ -118,4 +119,11 @@ long fs_mtime(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     return (long)st.st_mtime;
+}
+
+sol_bool fs_fsync_file(FILE *f) {
+    if (!f) return SOL_FALSE;
+    if (fflush(f) != 0) return SOL_FALSE;
+    if (fsync(fileno(f)) != 0) return SOL_FALSE;
+    return SOL_TRUE;
 }
