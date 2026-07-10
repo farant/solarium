@@ -13964,10 +13964,190 @@ static RhiTexture disk_preview(AppState *st, const char *ref, float *out_aspect)
     return load_texture(ref);                     /* the actual image, cached sRGB */
 }
 
+/* --- Arrivals provider --- boards that arrived from remote but belong to a
+   world not currently loaded here (parked by sync_apply_one). The single
+   action "Place" creates the board in front of the player, replays every
+   parked event for it and its cards through sync_apply_one (hook suppressed),
+   then rewrites the arrivals file without those events. */
+
+/* Distinct-board collector: walk arrivals lines, parse JSON, collect up to
+   cap board nids+titles.  Returns the count. */
+static int arrivals_enumerate(AppState *st, BrowserItem *out, int cap) {
+    char **lines = (char **)0;
+    int    n = 0, nlines = 0, i;
+    char   seen_nids[BROWSER_MAX_ITEMS][NID_LEN + 1];
+    int    seen_n = 0;
+    if (!st->sync_store_ok || !st->scene.world_id[0]) return 0;
+    nlines = syncstore_arrivals_load(&st->sync_store, st->scene.world_id, &lines);
+    if (nlines <= 0) return 0;
+    for (i = 0; i < nlines && n < cap; i++) {
+        JsonValue  *ev = json_parse(lines[i]);
+        const char *ek = json_string(json_member(ev, "entity_kind"));
+        const char *en = json_string(json_member(ev, "entity_nid"));
+        const char *op = json_string(json_member(ev, "op"));
+        const JsonValue *pl = json_member(ev, "payload");
+        int dup = 0;
+        int si;
+        if (!ek || !en || strcmp(ek, "board") != 0) { json_free(ev); continue; }
+        /* only create/update expose a title; deletes we still show by nid */
+        for (si = 0; si < seen_n; si++)
+            if (strcmp(seen_nids[si], en) == 0) { dup = 1; break; }
+        if (!dup && seen_n < BROWSER_MAX_ITEMS) {
+            const char *title = json_string(json_member(pl, "title"));
+            strncpy(seen_nids[seen_n], en, NID_LEN);
+            seen_nids[seen_n][NID_LEN] = '\0';
+            seen_n++;
+            strncpy(out[n].ref,  en, BROWSER_REF_CAP - 1);
+            out[n].ref[BROWSER_REF_CAP - 1] = '\0';
+            if (title && title[0]) {
+                strncpy(out[n].name, title, BROWSER_NAME_CAP - 1);
+                out[n].name[BROWSER_NAME_CAP - 1] = '\0';
+            } else {
+                /* fallback: first 12 chars of nid */
+                strncpy(out[n].name, en, BROWSER_NAME_CAP - 1);
+                out[n].name[BROWSER_NAME_CAP - 1] = '\0';
+            }
+            n++;
+        }
+        (void)op;
+        json_free(ev);
+    }
+    syncstore_lines_free(lines, nlines);
+    return n;
+}
+
+static int arrivals_commands(AppState *st, const char *ref, const char **out, int cap) {
+    (void)st; (void)ref;
+    if (cap < 1) return 0;
+    out[0] = "Place";
+    return 1;
+}
+
+/* Forward declarations needed by arrivals_run. */
+static sol_bool sync_apply_one(AppState *st, const JsonValue *ev);
+
+/* Place a parked board: create it in front of the player (cmd_mint_whiteboard
+   math), overwrite its minted nid, replay every arrivals event for it and its
+   cards (with sync_apply_active set so saves don't re-journal), then rewrite
+   the arrivals file without the replayed lines. */
+static int arrivals_run(AppState *st, const char *ref, int cmd) {
+    Mesh    empty;
+    vec3    f, pos, one;
+    float   yaw;
+    sol_u32 h;
+    SceneObject *o;
+    char  **lines = (char **)0;
+    char  **kept  = (char **)0;
+    int     nlines = 0, nkept = 0, i;
+    /* placed_nids: board nid + every card nid we've placed during this replay
+       so we can accept card events whose board nid is already-placed */
+    char    placed_nids[BROWSER_MAX_ITEMS + 1][NID_LEN + 1];
+    int     placed_n = 0;
+    if (cmd != 0 || !ref || !ref[0]) return 0;
+    if (!st->sync_store_ok || !st->scene.world_id[0]) return 0;
+
+    /* --- create the board (cmd_mint_whiteboard geometry) ------------------- */
+    memset(&empty, 0, sizeof empty);
+    f = camera_forward(&st->camera);
+    f.y = 0.0f;
+    if (vec3_dot(f, f) < 1e-6f) f = vec3_make(0.0f, 0.0f, -1.0f);
+    f   = vec3_normalize(f);
+    pos = vec3_add(st->camera.pos, vec3_scale(f, 2.2f));
+    pos.y = mint_ground(st, pos) + 0.9f;
+    yaw   = atan2f(-f.x, -f.z);
+    one   = vec3_make(1.0f, 1.0f, 1.0f);
+    h = scene_add(&st->scene, 0, empty, pos,
+                  quat_from_axis_angle(vec3_make(0.0f, 1.0f, 0.0f), yaw), one);
+    scene_mesh_ref_set(&st->scene, h, "board");
+    scene_meta_set(&st->scene, h, "name", "board");
+    scene_meta_set(&st->scene, h, "workspace",
+                   st->scene.active_ws[0] ? st->scene.active_ws : "home");
+    /* overwrite the minted nid with the parked board nid */
+    o = scene_get(&st->scene, h);
+    if (o) {
+        free(o->nid);
+        o->nid = reader_strdup(ref);
+    }
+    scene_resolve_meshes(&st->scene);
+
+    /* record the board as placed so card-events for it will find a known handle */
+    strncpy(placed_nids[placed_n], ref, NID_LEN);
+    placed_nids[placed_n][NID_LEN] = '\0';
+    placed_n++;
+
+    /* --- replay parked events --------------------------------------------- */
+    nlines = syncstore_arrivals_load(&st->sync_store, st->scene.world_id, &lines);
+    kept   = (char **)malloc((size_t)(nlines > 0 ? nlines : 1) * sizeof(char *));
+    if (!kept) {
+        syncstore_lines_free(lines, nlines);
+        app_scene_save(st);
+        return 1;
+    }
+    st->sync_apply_active = SOL_TRUE;
+    for (i = 0; i < nlines; i++) {
+        JsonValue  *ev     = json_parse(lines[i]);
+        const char *ek     = json_string(json_member(ev, "entity_kind"));
+        const char *en     = json_string(json_member(ev, "entity_nid"));
+        const JsonValue *pl = json_member(ev, "payload");
+        const char *brd    = json_string(json_member(pl, "board"));
+        int replay = 0;
+        int si;
+        if (!ek || !en) { json_free(ev); kept[nkept++] = lines[i]; continue; }
+        /* board event for THIS board */
+        if (strcmp(ek, "board") == 0 && strcmp(en, ref) == 0) {
+            replay = 1;
+        }
+        /* card whose board payload matches this board nid */
+        if (!replay && strcmp(ek, "card") == 0 && brd && strcmp(brd, ref) == 0) {
+            replay = 1;
+        }
+        /* card whose own nid was already placed during this replay */
+        if (!replay && strcmp(ek, "card") == 0) {
+            for (si = 0; si < placed_n; si++) {
+                if (strcmp(placed_nids[si], en) == 0) { replay = 1; break; }
+            }
+        }
+        if (replay) {
+            sync_apply_one(st, ev);
+            /* record this entity as placed */
+            if (placed_n < BROWSER_MAX_ITEMS) {
+                strncpy(placed_nids[placed_n], en, NID_LEN);
+                placed_nids[placed_n][NID_LEN] = '\0';
+                placed_n++;
+            }
+            json_free(ev);
+            free(lines[i]);
+        } else {
+            json_free(ev);
+            kept[nkept++] = lines[i];
+        }
+    }
+    st->sync_apply_active = SOL_FALSE;
+    app_scene_save(st);
+    /* refresh shadow so the next local save doesn't re-diff the replayed ops */
+    snap_free(&st->sync_shadow);
+    snap_take(&st->scene, &st->sync_shadow);
+    syncstore_arrivals_rewrite(&st->sync_store, st->scene.world_id, kept, nkept);
+    /* free only the KEPT lines (replayed ones were already freed above) */
+    for (i = 0; i < nkept; i++) free(kept[i]);
+    free(kept);
+    free(lines);   /* the array; elements already freed */
+    st->browser_items_type = -1;   /* force re-list so Arrivals refreshes */
+    return 1;                      /* stay open */
+}
+
+static RhiTexture arrivals_preview(AppState *st, const char *ref, float *out_aspect) {
+    RhiTexture none;
+    (void)st; (void)ref; (void)out_aspect;
+    none.id = 0;
+    return none;
+}
+
 static const TypeProvider g_providers[] = {
     { "Pictures", pictures_enumerate, pictures_commands, pictures_run, pictures_preview },
     { "Places",   places_enumerate,   places_commands,   places_run,   places_preview },
-    { "Files",    disk_enumerate,     disk_commands,     disk_run,     disk_preview }
+    { "Files",    disk_enumerate,     disk_commands,     disk_run,     disk_preview },
+    { "Arrivals", arrivals_enumerate, arrivals_commands, arrivals_run, arrivals_preview }
 };
 #define G_PROVIDER_COUNT ((int)(sizeof g_providers / sizeof g_providers[0]))
 typedef char browser_provider_cap_check[G_PROVIDER_COUNT <= 8 ? 1 : -1];  /* typenames[8]/type_order[8] */
@@ -16796,13 +16976,269 @@ static void on_key(GLFWwindow *window, int key, int scancode, int action, int mo
     }
 }
 
-/* Task 11 stub: apply lands in Task 12. */
+/* Apply one pulled event to the scene.  Known-board events mutate directly;
+   events for boards this world lacks (and their cards) PARK in the arrivals
+   file (spec §9).  Runs with sync_apply_active set — app_scene_save journals
+   nothing.  Returns SOL_TRUE if handled (parked counts as handled). */
+static sol_bool sync_apply_one(AppState *st, const JsonValue *ev) {
+    const char *ek  = json_string(json_member(ev, "entity_kind"));
+    const char *en  = json_string(json_member(ev, "entity_nid"));
+    const char *op  = json_string(json_member(ev, "op"));
+    const JsonValue *pl = json_member(ev, "payload");
+    sol_u32 h;
+    SceneObject *o;
+    JsonW w;
+
+    if (!ek || !en || !op) return SOL_TRUE; /* malformed: skip quietly */
+
+    h = scene_handle_for_nid(&st->scene, en);
+
+    /* ---- board events ----------------------------------------------------- */
+    if (strcmp(ek, "board") == 0) {
+        if (strcmp(op, "delete") == 0) {
+            if (h == 0) {
+                /* unknown board delete: park to keep bundle consistent */
+                jw_init(&w);
+                json_write_value(&w, ev);
+                syncstore_arrivals_append(&st->sync_store,
+                                         st->scene.world_id, jw_cstr(&w));
+                jw_free(&w);
+                return SOL_TRUE;
+            }
+            /* delete: remove all children first */
+            {
+                sol_u32 kids[2048];
+                int     nk = 0, ki;
+                sol_u32 si;
+                for (si = 0; si < st->scene.count; si++) {
+                    if (st->scene.objects[si].parent == h && nk < 2048)
+                        kids[nk++] = st->scene.objects[si].handle;
+                }
+                for (ki = 0; ki < nk; ki++) delete_board_card(st, kids[ki]);
+            }
+            scene_remove(&st->scene, h);
+            arrows_rebuild(st);
+            return SOL_TRUE;
+        }
+
+        /* create or update for an UNKNOWN board: park */
+        if (h == 0) {
+            jw_init(&w);
+            json_write_value(&w, ev);
+            syncstore_arrivals_append(&st->sync_store,
+                                     st->scene.world_id, jw_cstr(&w));
+            jw_free(&w);
+            return SOL_TRUE;
+        }
+
+        /* board update, h != 0: apply payload fields */
+        {
+            const char *title  = json_string(json_member(pl, "title"));
+            const char *ws     = json_string(json_member(pl, "workspace"));
+            const char *pages  = json_string(json_member(pl, "pages"));
+            const char *ap     = json_string(json_member(pl, "active_page"));
+            const JsonValue *wv = json_member(pl, "w");
+            const JsonValue *hv = json_member(pl, "h");
+            if (title)  scene_meta_set(&st->scene, h, "name",        title);
+            if (ws)     scene_meta_set(&st->scene, h, "workspace",   ws);
+            if (pages)  scene_meta_set(&st->scene, h, "pages",       pages);
+            if (ap)     scene_meta_set(&st->scene, h, "active_page", ap);
+            if (wv || hv) {
+                float p3[3];
+                o = scene_get(&st->scene, h);
+                p3[0] = wv ? (float)json_number(wv, 0.0)
+                           : mesh_ref_param("board", o ? o->mesh_params : (float *)0,
+                                            o ? o->mesh_param_count : 0, "w");
+                p3[1] = hv ? (float)json_number(hv, 0.0)
+                           : mesh_ref_param("board", o ? o->mesh_params : (float *)0,
+                                            o ? o->mesh_param_count : 0, "h");
+                p3[2] = mesh_ref_param("board", o ? o->mesh_params : (float *)0,
+                                       o ? o->mesh_param_count : 0, "t");
+                scene_mesh_params_set(&st->scene, h, p3, 3);
+            }
+        }
+        return SOL_TRUE;
+    }
+
+    /* ---- card events ------------------------------------------------------ */
+    if (strcmp(ek, "card") == 0) {
+        const char *brd_nid = json_string(json_member(pl, "board"));
+        sol_u32     bh      = brd_nid ? scene_handle_for_nid(&st->scene, brd_nid) : 0;
+
+        if (strcmp(op, "delete") == 0) {
+            if (h == 0) return SOL_TRUE;   /* already gone: silently handled */
+            delete_board_card(st, h);
+            arrows_rebuild(st);
+            return SOL_TRUE;
+        }
+
+        if (strcmp(op, "create") == 0) {
+            Mesh    empty;
+            vec3    one = vec3_make(1.0f, 1.0f, 1.0f);
+            float   cx, cy;
+            const char *ckind   = json_string(json_member(pl, "kind"));
+            const char *ctext   = json_string(json_member(pl, "text"));
+            const char *cws     = json_string(json_member(pl, "workspace"));
+            const char *cpage   = json_string(json_member(pl, "page"));
+            const char *clink   = json_string(json_member(pl, "link"));
+            const char *ccont   = json_string(json_member(pl, "content"));
+            double      ctsize  = json_number(json_member(pl, "text_size"), 0.0);
+            double      cminh   = json_number(json_member(pl, "min_h"), 0.0);
+            double      cw      = json_number(json_member(pl, "w"), 0.0);
+            double      ch_     = json_number(json_member(pl, "h"), 0.0);
+            char        numbuf[32];
+            sol_u32     nh;
+
+            if (h != 0) goto card_update; /* create for an already-known nid: treat as update */
+
+            if (bh == 0) {
+                /* board unknown and card unknown: park */
+                jw_init(&w);
+                json_write_value(&w, ev);
+                syncstore_arrivals_append(&st->sync_store,
+                                         st->scene.world_id, jw_cstr(&w));
+                jw_free(&w);
+                return SOL_TRUE;
+            }
+
+            memset(&empty, 0, sizeof empty);
+            cx = (float)json_number(json_member(pl, "x"), 0.0);
+            cy = (float)json_number(json_member(pl, "y"), 0.0);
+            nh = scene_add(&st->scene, bh, empty,
+                           vec3_make(cx, cy, 0.0f),
+                           quat_identity(), one);
+            /* overwrite minted nid with the event's nid (scene_load pass-1 technique) */
+            {
+                SceneObject *no = scene_get(&st->scene, nh);
+                if (no) {
+                    free(no->nid);
+                    no->nid = reader_strdup(en);
+                }
+            }
+            /* kind + mesh_ref */
+            if (ckind && strcmp(ckind, "alias") == 0) {
+                scene_kind_set(&st->scene, nh, KIND_ALIAS);
+                scene_mesh_ref_set(&st->scene, nh, "card");
+            } else if (ckind && strcmp(ckind, "picture") == 0) {
+                scene_kind_set(&st->scene, nh, KIND_PLAIN);
+                scene_mesh_ref_set(&st->scene, nh, "picture");
+            } else if (ckind && strcmp(ckind, "folderbook") == 0) {
+                scene_kind_set(&st->scene, nh, KIND_PLAIN);
+                scene_mesh_ref_set(&st->scene, nh, "folderbook");
+            } else {
+                scene_kind_set(&st->scene, nh, KIND_NOTE);
+                scene_mesh_ref_set(&st->scene, nh, "card");
+            }
+            /* metas */
+            if (ctext)  scene_meta_set(&st->scene, nh, "text",      ctext);
+            if (cws)    scene_meta_set(&st->scene, nh, "workspace",  cws);
+            if (cpage)  scene_meta_set(&st->scene, nh, "page",       cpage);
+            if (clink)  scene_meta_set(&st->scene, nh, "link",       clink);
+            if (ctsize > 0.0) {
+                sprintf(numbuf, "%g", ctsize);
+                scene_meta_set(&st->scene, nh, "text_size", numbuf);
+            }
+            if (cminh > 0.0) {
+                sprintf(numbuf, "%g", cminh);
+                scene_meta_set(&st->scene, nh, "min_h", numbuf);
+            }
+            if (ccont)  scene_content_set(&st->scene, nh, ccont);
+            /* mesh params w/h/t */
+            {
+                float cp3[3];
+                cp3[0] = cw  > 0.0 ? (float)cw  : NOTE_CARD_W;
+                cp3[1] = ch_ > 0.0 ? (float)ch_ : NOTE_CARD_H;
+                cp3[2] = NOTE_CARD_T;
+                scene_mesh_params_set(&st->scene, nh, cp3, 3);
+            }
+            scene_resolve_meshes(&st->scene);
+            apply_kind_materials(&st->scene);
+            return SOL_TRUE;
+        }
+
+        /* update: h may be 0 (unknown card) or non-zero */
+        card_update:
+        if (h == 0) return SOL_TRUE;   /* unknown card update: skip quietly (forward compat) */
+        {
+            const char *ut  = json_string(json_member(pl, "text"));
+            const char *uws = json_string(json_member(pl, "workspace"));
+            const char *upg = json_string(json_member(pl, "page"));
+            const char *ulk = json_string(json_member(pl, "link"));
+            const char *uco = json_string(json_member(pl, "content"));
+            const JsonValue *xv = json_member(pl, "x");
+            const JsonValue *yv = json_member(pl, "y");
+            const JsonValue *wv = json_member(pl, "w");
+            const JsonValue *hv = json_member(pl, "h");
+            const JsonValue *tsv = json_member(pl, "text_size");
+            const JsonValue *mhv = json_member(pl, "min_h");
+            char nbuf[32];
+            if (ut)  scene_meta_set(&st->scene, h, "text",      ut);
+            if (uws) scene_meta_set(&st->scene, h, "workspace",  uws);
+            if (upg) scene_meta_set(&st->scene, h, "page",       upg);
+            if (ulk) scene_meta_set(&st->scene, h, "link",       ulk);
+            if (uco) scene_content_set(&st->scene, h, uco);
+            if (xv || yv) {
+                o = scene_get(&st->scene, h);
+                if (o) {
+                    if (xv) o->pos.x = (float)json_number(xv, (double)o->pos.x);
+                    if (yv) o->pos.y = (float)json_number(yv, (double)o->pos.y);
+                }
+            }
+            if (wv || hv) {
+                float cp3[3];
+                o = scene_get(&st->scene, h);
+                cp3[0] = wv ? (float)json_number(wv, 0.0)
+                            : mesh_ref_param("card", o ? o->mesh_params : (float *)0,
+                                             o ? o->mesh_param_count : 0, "w");
+                cp3[1] = hv ? (float)json_number(hv, 0.0)
+                            : mesh_ref_param("card", o ? o->mesh_params : (float *)0,
+                                             o ? o->mesh_param_count : 0, "h");
+                cp3[2] = NOTE_CARD_T;
+                scene_mesh_params_set(&st->scene, h, cp3, 3);
+            }
+            if (tsv) {
+                sprintf(nbuf, "%g", json_number(tsv, 0.0));
+                scene_meta_set(&st->scene, h, "text_size", nbuf);
+            }
+            if (mhv) {
+                sprintf(nbuf, "%g", json_number(mhv, 0.0));
+                scene_meta_set(&st->scene, h, "min_h", nbuf);
+            }
+        }
+        return SOL_TRUE;
+    }
+
+    /* unknown entity kind: skip quietly (forward compatibility) */
+    return SOL_TRUE;
+}
+
+/* Batch-apply pulled events. Echo-suppressed (skip events from this machine).
+   Runs with sync_apply_active set so no re-journaling occurs (spec §8).
+   Refreshes the shadow after the batch so the next local save doesn't re-diff
+   remote changes (spec §9 absorb rule). */
 static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
     AppState *st = (AppState *)ctx;
-    (void)events_json;
-    sprintf(st->sync_status_msg, "apply lands in Task 12");
-    st->sync_status_until = glfwGetTime() + 3.0;
-    return SOL_FALSE;
+    JsonValue *arr = json_parse(events_json);
+    sol_u32 i, n;
+    sol_bool all_ok = SOL_TRUE;
+    if (!arr || arr->type != JSON_ARRAY) { json_free(arr); return SOL_FALSE; }
+    st->sync_apply_active = SOL_TRUE;
+    n = json_count(arr);
+    for (i = 0; i < n; i++) {
+        const JsonValue *ev     = json_index(arr, i);
+        const char      *origin = json_string(json_member(ev, "origin"));
+        if (origin && strcmp(origin, st->sync_machine) == 0) continue; /* echo */
+        if (!sync_apply_one(st, ev)) all_ok = SOL_FALSE;
+    }
+    if (n > 0) app_scene_save(st);  /* one save per batch; hook suppressed */
+    st->sync_apply_active = SOL_FALSE;
+    if (all_ok) {
+        /* shadow absorbs remote changes so the next local save doesn't re-diff them */
+        snap_free(&st->sync_shadow);
+        snap_take(&st->scene, &st->sync_shadow);
+    }
+    json_free(arr);
+    return all_ok;
 }
 
 /* Per-frame: drain http_poll results for the sign-in sequence. */
