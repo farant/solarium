@@ -77,6 +77,7 @@ int main(void) {
         for (i = 0; i < 12; i++) pos += sprintf(deep + pos, "{\"a\":");
         pos += sprintf(deep + pos, "1");
         for (i = 0; i < 12; i++) pos += sprintf(deep + pos, "}");
+        pos += sprintf(deep + pos, "}");
         deep[pos] = 0;
         expect(!valid(deep), "12-deep nested payload invalid");
     }
