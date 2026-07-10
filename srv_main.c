@@ -343,6 +343,8 @@ int main(int argc, char **argv) {
             memset(&ev, 0, sizeof ev);
             ev.actor_id = 0;                 /* system */
             ev.origin_device = "seed";
+            ev.world_id = "";
+            ev.client_op = "";
             ev.entity_kind = "board";
             ev.entity_nid = nidbuf;
             ev.op = "create";

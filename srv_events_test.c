@@ -22,6 +22,8 @@ static long append(SrvDb *db, const char *nid, const char *op, const char *paylo
     memset(&ev, 0, sizeof ev);
     ev.actor_id = 7;
     ev.origin_device = "testdev";
+    ev.world_id = "01WORLDAAAAAAAAAAAAAAAAAAA";
+    ev.client_op = "";
     ev.entity_kind = "board";
     ev.entity_nid = nid;
     ev.op = op;
@@ -87,7 +89,7 @@ int main(void) {
     }
 
     /* cursor query */
-    expect(srv_events_after(&db, 0, 100, &evs, &count) == 0 && count == 6,
+    expect(srv_events_after(&db, NULL, 0, 100, &evs, &count) == 0 && count == 6,
            "after(0) returns all 6");
     expect(evs[0].id == id1 && strcmp(evs[0].op, "create") == 0
         && strcmp(evs[0].origin_device, "testdev") == 0
@@ -95,14 +97,84 @@ int main(void) {
            "first event roundtrips");
     srv_events_free(evs, count);
 
-    expect(srv_events_after(&db, id2, 100, &evs, &count) == 0 && count == 4
+    expect(srv_events_after(&db, NULL, id2, 100, &evs, &count) == 0 && count == 4
         && evs[0].id == id3,
            "after(id2) starts at id3");
     srv_events_free(evs, count);
 
-    expect(srv_events_after(&db, 0, 2, &evs, &count) == 0 && count == 2,
+    expect(srv_events_after(&db, NULL, 0, 2, &evs, &count) == 0 && count == 2,
            "max caps the page");
     srv_events_free(evs, count);
+
+    /* idempotency: same client_op appends once */
+    {
+        SrvEventIn ev;
+        long id_a = 0, id_b = 0;
+        memset(&ev, 0, sizeof ev);
+        ev.actor_id = 7; ev.origin_device = "testdev";
+        ev.world_id = "01WORLDAAAAAAAAAAAAAAAAAAA";
+        ev.client_op = "01OPAAAAAAAAAAAAAAAAAAAAAA";
+        ev.entity_kind = "board"; ev.entity_nid = "DDDDDDDDDDDDDDDDDDDDDDDDDD";
+        ev.op = "create"; ev.payload = "{\"title\":\"Dup\"}";
+        expect(srv_events_append(&db, &ev, &id_a) == 0 && id_a > 0, "client_op first append");
+        expect(srv_events_append(&db, &ev, &id_b) == 0 && id_b == id_a,
+               "client_op duplicate returns existing id, no new event");
+    }
+
+    /* world filter */
+    {
+        SrvEventIn ev;
+        long id = 0;
+        SrvEventOut *evs = NULL; int count = 0;
+        memset(&ev, 0, sizeof ev);
+        ev.actor_id = 7; ev.origin_device = "testdev";
+        ev.world_id = "01WORLDBBBBBBBBBBBBBBBBBBB"; ev.client_op = "";
+        ev.entity_kind = "board"; ev.entity_nid = "EEEEEEEEEEEEEEEEEEEEEEEEEE";
+        ev.op = "create"; ev.payload = "{\"title\":\"Elsewhere\"}";
+        expect(srv_events_append(&db, &ev, &id) == 0, "append world B");
+        expect(srv_events_after(&db, "01WORLDBBBBBBBBBBBBBBBBBBB", 0, 100, &evs, &count) == 0
+               && count == 1 && strcmp(evs[0].entity_nid, "EEEEEEEEEEEEEEEEEEEEEEEEEE") == 0,
+               "world filter isolates");
+        srv_events_free(evs, count);
+        expect(srv_events_after(&db, NULL, 0, 100, &evs, &count) == 0 && count >= 8,
+               "NULL world = unfiltered");
+        srv_events_free(evs, count);
+    }
+
+    /* cards projection */
+    {
+        SrvEventIn ev;
+        long id = 0;
+        memset(&ev, 0, sizeof ev);
+        ev.actor_id = 7; ev.origin_device = "testdev";
+        ev.world_id = "01WORLDAAAAAAAAAAAAAAAAAAA"; ev.client_op = "";
+        ev.entity_kind = "card"; ev.entity_nid = "CARD0AAAAAAAAAAAAAAAAAAAAA";
+        ev.op = "create";
+        ev.payload = "{\"board\":\"AAAAAAAAAAAAAAAAAAAAAAAAAA\",\"page\":\"/\","
+                     "\"kind\":\"note\",\"text\":\"hello\",\"x\":0.5,\"y\":-0.25,"
+                     "\"w\":0.4,\"h\":0.3}";
+        expect(srv_events_append(&db, &ev, &id) == 0, "card create appends");
+        ev.op = "update"; ev.payload = "{\"text\":\"hello2\"}";
+        expect(srv_events_append(&db, &ev, &id) == 0, "card update appends");
+        {
+            sqlite3 *r = srv_db_ropen(&db);
+            sqlite3_stmt *st = NULL;
+            int ok = 0;
+            sqlite3_prepare_v2(r, "SELECT text, x, deleted FROM cards WHERE nid=?",
+                               -1, &st, NULL);
+            sqlite3_bind_text(st, 1, "CARD0AAAAAAAAAAAAAAAAAAAAA", -1, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                ok = strcmp((const char *)sqlite3_column_text(st, 0), "hello2") == 0
+                  && sqlite3_column_double(st, 1) == 0.5
+                  && sqlite3_column_int(st, 2) == 0;
+            }
+            sqlite3_finalize(st);
+            srv_db_rclose(r);
+            expect(ok, "card projected: update keeps x, changes text");
+        }
+        ev.op = "delete"; ev.payload = "{}";
+        expect(srv_events_append(&db, &ev, &id) == 0, "card delete appends");
+    }
 
     srv_db_close(&db);
     unlink(DBF); unlink(DBF "-wal"); unlink(DBF "-shm");

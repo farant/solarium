@@ -14,7 +14,9 @@ typedef struct SrvEventIn {
     long        ts;              /* 0 = stamp with time(NULL) */
     long        actor_id;        /* users.id; 0 = system (seed) */
     const char *origin_device;   /* "" ok; echo-suppression key for sync */
-    const char *entity_kind;     /* "board" | future kinds */
+    const char *world_id;        /* NEW; "" allowed (legacy/seed) */
+    const char *client_op;       /* NEW; "" = no idempotency key */
+    const char *entity_kind;     /* "board" | "card" | future */
     const char *entity_nid;
     const char *op;              /* "create" | "update" | "delete" */
     const char *payload;         /* JSON object text (changed fields) */
@@ -23,6 +25,8 @@ typedef struct SrvEventIn {
 typedef struct SrvEventOut {
     long  id, ts, actor_id;
     char  origin_device[64];
+    char  world_id[NID_LEN + 1];     /* NEW */
+    char  client_op[NID_LEN + 1];    /* NEW */
     char  entity_kind[16];
     char  entity_nid[NID_LEN + 1];
     char  op[8];
@@ -30,7 +34,7 @@ typedef struct SrvEventOut {
 } SrvEventOut;
 
 int  srv_events_append(SrvDb *db, const SrvEventIn *in, long *out_id);
-int  srv_events_after (SrvDb *db, long cursor, int max,
+int  srv_events_after (SrvDb *db, const char *world_id, long cursor, int max,
                        SrvEventOut **out, int *count);
 void srv_events_free  (SrvEventOut *evs, int count);
 
