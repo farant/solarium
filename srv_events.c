@@ -324,8 +324,15 @@ int srv_events_append(SrvDb *db, const SrvEventIn *in, long *out_id) {
         if (ok) new_id = (long)sqlite3_last_insert_rowid(db->w);
         /* If INSERT failed due to partial unique index on client_op, try to find it. */
         if (!ok && in->client_op && in->client_op[0]) {
-            new_id = find_client_op(db, in->client_op);
-            if (new_id) ok = 1;  /* Treat as success: idempotency matched */
+            long existing = find_client_op(db, in->client_op);
+            if (existing) {
+                /* another writer won the client_op race: their event (and its
+                   projection) is already committed — abandon ours entirely */
+                srv_db_exec(db, "ROLLBACK;");
+                *out_id = existing;
+                srv_db_wunlock(db);
+                return 0;
+            }
         }
     }
 
