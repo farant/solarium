@@ -12,6 +12,7 @@
 #include "mesh.h"      /* mesh_ref_schema: the registry names the param attrs (item 5) */
 #include "texgen.h"    /* texgen_schema: synthesized materials name their knobs the same way */
 #include "component.h" /* component_schema: behavior attrs by name (P4 item 6) */
+#include "nid.h"       /* nid_generate: mints world_id on first load (spec §3) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +107,17 @@ sol_bool scene_save(Scene *s, const char *path) {
     if (!f) return SOL_FALSE;
 
     fprintf(f, "<scene version=\"1\">\n");
+
+    /* world header (Task 8): written before all <object> elements when the
+       scene has been given an identity (either loaded from a file that already
+       had one, or minted post-load and then re-saved). */
+    if (s->world_id[0]) {
+        fprintf(f, "  <world");
+        write_attr(f, "id", s->world_id);
+        if (s->world_name[0]) write_attr(f, "name", s->world_name);
+        fprintf(f, " sync=\"%s\" />\n", s->world_sync ? "on" : "off");
+    }
+
     for (i = 0; i < s->count; i++) {
         SceneObject *o    = &s->objects[i];
         const char  *pnid = "";                       /* root -> parent="" */
@@ -329,12 +341,35 @@ sol_bool scene_load(Scene *s, const char *path) {
     scene_init(s);
     empty.vbuffer.id = 0; empty.ibuffer.id = 0; empty.index_count = 0;
 
-    /* Pass 1: create every object with its file nid + self-contained data. */
+    /* Pass 1: create every object with its file nid + self-contained data.
+       Also read the <world> header (not an object; no scene_add). */
     for (i = 0; i < sn->child_count; i++) {
         StmlNode   *on = sn->children[i];
         StmlNode   *mn;
         const char *nid, *mref;
         sol_u32     h, j;
+
+        /* world header (Task 8, spec §3): read identity attrs, do not create
+           an object. identity is a property of the world, not of any object. */
+        if (on->tag && strcmp(on->tag, "world") == 0) {
+            const char *wid  = stml_attr(on, "id");
+            const char *wnam = stml_attr(on, "name");
+            const char *wsyn = stml_attr(on, "sync");
+            if (wid) {
+                size_t n = strlen(wid);
+                if (n > NID_LEN) n = NID_LEN;
+                memcpy(s->world_id, wid, n);
+                s->world_id[n] = '\0';
+            }
+            if (wnam) {
+                size_t n = strlen(wnam);
+                if (n > 127) n = 127;
+                memcpy(s->world_name, wnam, n);
+                s->world_name[n] = '\0';
+            }
+            s->world_sync = (wsyn && strcmp(wsyn, "on") == 0) ? SOL_TRUE : SOL_FALSE;
+            continue;
+        }
 
         if (!on->tag || strcmp(on->tag, "object") != 0) continue;   /* skip foreign tags */
 
@@ -482,6 +517,14 @@ sol_bool scene_load(Scene *s, const char *path) {
                 if (ty) scene_rel_add(s, h, ty, tn ? scene_handle_for_nid(s, tn) : 0);
             }
         }
+    }
+
+    /* Mint world_id if the file had no <world> element (spec §3: identity is
+       a property of worlds; minted on first load, persisted by the next save).
+       Copies-share-identity: only mint when absent, never overwrite an existing
+       id read from the file above. */
+    if (s->world_id[0] == '\0') {
+        nid_generate(s->world_id);
     }
 
     stml_free(root);

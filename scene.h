@@ -5,6 +5,7 @@
 #include "sol_types.h"
 #include "mesh.h"
 #include "material.h"
+#include "nid.h"       /* NID_LEN: used for world_id fixed array in Scene */
 
 #define SOL_WS_NAME_CAP 64   /* max workspace-name length + NUL */
 
@@ -97,6 +98,11 @@ typedef struct {
     char     active_ws[SOL_WS_NAME_CAP];  /* runtime view filter: the workspace
                           currently shown; "" = unfiltered (show all). NEVER
                           serialized — reset on load, set by the app. */
+    /* world identity (sync Task 8, spec §3): minted on first load if the
+       file has no <world> header; persisted by the next save. */
+    char     world_id[NID_LEN + 1];    /* minted on load if the file lacks one */
+    char     world_name[128];          /* "" = unnamed */
+    sol_bool world_sync;               /* the file's sync attribute */
     /* handle -> objects[] index, for O(1) scene_get (per-frame CPU spec, Part B).
        Sized >= next_handle; SCENE_NO_INDEX = absent. scene_add keeps it current
        (append never shifts); scene_remove sets _dirty (its memmove shifts every

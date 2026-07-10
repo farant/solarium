@@ -66,6 +66,10 @@ int main(void) {
     empty.bounds.max = v3(0.0f, 0.0f, 0.0f);
 
     scene_init(&scene);
+    /* Give the scene a world_id before the first save so the round-trip
+       save->load->save stays byte-identical (loaded scenes mint a world_id
+       on the first load, so the re-save would otherwise differ). */
+    nid_generate(scene.world_id);
 
     floor_h  = scene_add(&scene, 0,        empty, v3(0.0f, 0.0f, 0.0f), q_identity(), v3(1.0f, 1.0f, 1.0f));
     anchor_h = scene_add(&scene, 0,        empty, v3(0.0f, 0.0f, 0.0f), q_identity(), v3(1.0f, 1.0f, 1.0f));
@@ -1068,6 +1072,33 @@ int main(void) {
         if (!found) { printf("FAIL: KIND_PORTAL did not round-trip\n"); return 1; }
         scene_free(&s); scene_free(&r);
         printf("portal kind round-trip: OK\n");
+    }
+
+    /* world header (Task 8): mint on load, roundtrip id/name/sync */
+    {
+        Scene s, t, u;
+        int ok = 1;
+
+        /* mint: a scene saved without a header loads with a fresh id */
+        scene_init(&s);
+        if (!scene_save(&s, "scene_io_test_world.stml")) { printf("FAIL world: save\n"); return 1; }
+        if (!scene_load(&t, "scene_io_test_world.stml")) { printf("FAIL world: load\n"); return 1; }
+        if (strlen(t.world_id) != NID_LEN) { printf("FAIL world: minted id\n"); ok = 0; }
+        if (t.world_sync) { printf("FAIL world: sync defaults off\n"); ok = 0; }
+
+        /* roundtrip: id/name/sync survive save+load */
+        strcpy(t.world_name, "test world");
+        t.world_sync = SOL_TRUE;
+        if (!scene_save(&t, "scene_io_test_world.stml")) { printf("FAIL world: resave\n"); ok = 0; }
+        if (!scene_load(&u, "scene_io_test_world.stml")) { printf("FAIL world: reload\n"); ok = 0; }
+        if (strcmp(u.world_id, t.world_id) != 0) { printf("FAIL world: id roundtrip\n"); ok = 0; }
+        if (strcmp(u.world_name, "test world") != 0) { printf("FAIL world: name roundtrip\n"); ok = 0; }
+        if (!u.world_sync) { printf("FAIL world: sync roundtrip\n"); ok = 0; }
+
+        if (ok) printf("ok   world header (mint, roundtrip)\n");
+        scene_free(&s); scene_free(&t); scene_free(&u);
+        remove("scene_io_test_world.stml");
+        if (!ok) return 1;
     }
 
     printf("scene_io_test: OK\n");

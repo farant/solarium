@@ -92,7 +92,38 @@ Consequences:
 
 ---
 
-## 3. Scene schema
+## 3. World header
+
+The optional `<world>` element is the FIRST child of `<scene>`, before any
+`<object>`. It records the persistent identity and sync state of the world the
+scene describes:
+
+```
+<world id="01ARZ3NDEKTSV4RRFFQ69G5FAV" name="My World" sync="on" />
+```
+
+| Attribute | Type | Notes |
+|---|---|---|
+| `id` | 26-char ULID string | persistent world identity — see §2 |
+| `name` | string | display label; omitted in the file when empty |
+| `sync` | `on` or `off` | whether the world participates in sync; default `off` |
+
+**Mint-on-load rule (spec §3):** identity is a property of worlds. If a file
+has no `<world>` element (any scene written before this feature, or a scene
+created without explicit identity), `scene_load` mints a fresh `world_id` after
+completing both passes. The id is held in memory and persisted the next time
+`scene_save` runs — loads never write files.
+
+**Copies share identity.** A file copy is the same world with the same id. Only
+an explicit "Fork world" operation (minting a new `world_id` before saving the
+copy) creates a new world. Copy‑paste of the file → same world; `Fork` → new.
+
+**`sync` defaults off.** A world that has never been registered with a sync
+server is written with `sync="off"`. Enabling sync is an explicit user action.
+
+---
+
+## 4. Scene schema
 
 ```
 <scene version="1">
@@ -237,7 +268,7 @@ imports.
 
 ---
 
-## 4. Worked example
+## 5. Worked example
 
 ```
 <scene version="1">
@@ -264,7 +295,7 @@ imports.
 
 ---
 
-## 5. Serialization rules
+## 6. Serialization rules
 
 - Floats are written with `%.9g` so `pos`/`rot`/`scale` round-trip exactly.
 - Save → load → save must be **byte-identical** (stronger than semantic: it

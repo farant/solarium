@@ -27,6 +27,9 @@ void scene_init(Scene *s) {
     s->handle_index       = NULL;   /* O(1) scene_get map: lazily grown */
     s->handle_index_cap   = 0;
     s->handle_index_dirty = SOL_FALSE;
+    s->world_id[0]   = '\0';    /* minted on first load if file lacks <world> */
+    s->world_name[0] = '\0';
+    s->world_sync    = SOL_FALSE;
 }
 
 /* free every string + collection an object owns (symmetric with the setters) */
