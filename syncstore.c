@@ -327,7 +327,8 @@ sol_bool syncstore_journal_truncate(SyncStore *st, const char *world_id,
     if (n < 0) return SOL_FALSE;
     if (n_acked <= 0 || n_acked > n) {
         syncstore_lines_free(lines, n);
-        return SOL_TRUE; /* nothing to do is a success */
+        /* caller acked more lines than exist (protocol bug) — succeed as a no-op rather than corrupt */
+        return SOL_TRUE;
     }
     ok = rewrite_lines(path, lines + n_acked, n - n_acked);
     syncstore_lines_free(lines, n);
@@ -419,6 +420,7 @@ sol_bool syncstore_registry_note(SyncStore *st, const char *world_id,
     sol_bool ok;
 
     prev[0] = '\0';
+    if (strlen(path) > SYNCSTORE_PATH_MAX - 1) return SOL_FALSE;
     spath(st, reg_path, NULL, "registry");
 
     n = load_lines(reg_path, &lines);

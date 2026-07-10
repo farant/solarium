@@ -7,6 +7,7 @@
 #define PLATFORM_FS_H
 
 #include "sol_base.h"
+#include <stdio.h>
 
 typedef struct {
     char    *name;      /* entry name only, not the full path; owned by the listing */
@@ -54,7 +55,6 @@ long fs_mtime(const char *path);
    the NUL. Either out pointer may be NULL. Caller frees. */
 char *fs_read_file(const char *path, long cap, long *out_len, int *out_truncated);
 
-#include <stdio.h>
 /* Flush a stdio stream to disk (fflush + fsync on the fd). The sync journal's
    durability point. SOL_FALSE on failure. */
 sol_bool fs_fsync_file(FILE *f);
