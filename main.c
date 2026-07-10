@@ -690,6 +690,7 @@ typedef struct AppState {
     int         sync_signin_step;     /* 0 none, 1 user collected/awaiting pass, 3 request in flight */
     char        sync_signin_user[64];
     int         sync_http_seq;        /* id space for non-engine requests (sign-in, worlds) */
+    int         sync_world_req;       /* id of a pending /worlds register (0 = none); enable sync only on its 200 */
 } AppState;
 
 /* sync seam: defined below near cmd_reload_scene; forward-declared so every
@@ -8627,16 +8628,18 @@ static void cmd_sync_world(AppState *st) {
     st->sync_http_seq++;
     http_request(st->sync_http_seq, req_url, tok, w.buf);
     jw_free(&w);
-    st->scene.world_sync = SOL_TRUE;
-    app_scene_save(st);
-    sync_world_changed(st);
-    sprintf(st->sync_status_msg, "world syncing");
+    /* Defer enabling sync until /worlds returns 200: the world must exist
+       server-side before the backfill push, or the push races registration
+       and 400s "unknown world" (terminal). sync_signin_poll finishes this
+       when the ack arrives. */
+    st->sync_world_req = st->sync_http_seq;
+    sprintf(st->sync_status_msg, "registering world...");
     st->sync_status_until = glfwGetTime() + 6.0;
 }
 static sol_bool can_sync_world(AppState *st) {
     char url[SYNCSTORE_URL_CAP];
     char tok[64];
-    return (sol_bool)(!st->scene.world_sync
+    return (sol_bool)(!st->scene.world_sync && !st->sync_world_req
         && syncstore_token_load(&st->sync_store, url, sizeof url, tok, sizeof tok));
 }
 
@@ -17334,6 +17337,26 @@ static void sync_signin_poll(AppState *st) {
                 json_free(root);
             } else {
                 sprintf(st->sync_status_msg, "sign-in failed (HTTP %d)", r->status);
+            }
+            st->sync_status_until = glfwGetTime() + 6.0;
+        }
+        /* /worlds registration ack: only now is it safe to enable sync and
+           backfill — the world is registered, so the backfill push can't race
+           it into a terminal "unknown world" 400. */
+        if (st->sync_world_req != 0 && r->id == st->sync_world_req) {
+            st->sync_world_req = 0;
+            if (r->status == 200) {
+                st->scene.world_sync = SOL_TRUE;
+                /* Empty the shadow so the save diffs empty->current and
+                   journals a create for every EXISTING board/card — publish
+                   the world that already exists, not just future edits. */
+                snap_free(&st->sync_shadow);
+                memset(&st->sync_shadow, 0, sizeof st->sync_shadow);
+                app_scene_save(st);
+                sync_world_changed(st);
+                sprintf(st->sync_status_msg, "world syncing");
+            } else {
+                sprintf(st->sync_status_msg, "world register failed (HTTP %d)", r->status);
             }
             st->sync_status_until = glfwGetTime() + 6.0;
         }
