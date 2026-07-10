@@ -67,6 +67,28 @@ int main(void) {
         expect(!valid(op), "oversized payload invalid");
     }
 
+    /* 12-deep nested payload: exceeds SYNC_PAYLOAD_DEPTH_MAX (8) */
+    {
+        static char deep[512];
+        int i, pos = 0;
+        pos += sprintf(deep + pos, "{\"client_op\":\"01OPAAAAAAAAAAAAAAAAAAAAAA\","
+                                   "\"entity_kind\":\"card\",\"entity_nid\":\"01CRDAAAAAAAAAAAAAAAAAAAAA\","
+                                   "\"op\":\"update\",\"payload\":");
+        for (i = 0; i < 12; i++) pos += sprintf(deep + pos, "{\"a\":");
+        pos += sprintf(deep + pos, "1");
+        for (i = 0; i < 12; i++) pos += sprintf(deep + pos, "}");
+        deep[pos] = 0;
+        expect(!valid(deep), "12-deep nested payload invalid");
+    }
+
+    /* 3-deep nested payload: well under SYNC_PAYLOAD_DEPTH_MAX (8) */
+    {
+        expect(valid("{\"client_op\":\"01OPAAAAAAAAAAAAAAAAAAAAAA\","
+                     "\"entity_kind\":\"card\",\"entity_nid\":\"01CRDAAAAAAAAAAAAAAAAAAAAA\","
+                     "\"op\":\"update\",\"payload\":{\"a\":{\"b\":{\"c\":1}}}}"),
+               "3-deep nested payload valid");
+    }
+
     printf(g_fail ? "srv_sync_test: FAIL\n" : "srv_sync_test: all ok\n");
     return g_fail;
 }

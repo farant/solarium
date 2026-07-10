@@ -202,6 +202,31 @@ static int world_known(SrvDb *db, const char *world_id) {
 
 /* ---- op validation (exported for srv_sync_test) -------------------------- */
 
+#define SYNC_PAYLOAD_DEPTH_MAX 8
+
+/* Deepest nesting in a payload subtree. Bounded so json_write_value can
+   never reach JsonW's depth abort (JW_DEPTH_MAX) on hostile input. */
+static int payload_depth(const JsonValue *v) {
+    sol_u32 i;
+    int d, m = 0;
+    if (!v) return 0;
+    if (v->type == JSON_ARRAY) {
+        for (i = 0; i < v->u.array.count; i++) {
+            d = payload_depth(v->u.array.items[i]);
+            if (d > m) m = d;
+        }
+        return m + 1;
+    }
+    if (v->type == JSON_OBJECT) {
+        for (i = 0; i < v->u.object.count; i++) {
+            d = payload_depth(v->u.object.members[i].value);
+            if (d > m) m = d;
+        }
+        return m + 1;
+    }
+    return 0;
+}
+
 int sync_op_valid(const JsonValue *op) {
     const char *client_op, *kind, *nid, *o;
     const JsonValue *payload;
@@ -218,8 +243,12 @@ int sync_op_valid(const JsonValue *op) {
             && strcmp(o, "delete") != 0)) return 0;
     if (!payload || payload->type != JSON_OBJECT) return 0;
     /* payload size cap: bound the text field (the only unbounded one) and
-       member count instead of re-serializing */
+       member count instead of re-serializing. The caps bound the dominant
+       fields rather than the serialized total; a payload can legally exceed
+       8192 serialized bytes by bounded amounts — deliberate (re-serializing
+       to measure would double the work). */
     if (json_count(payload) > 64) return 0;
+    if (payload_depth(payload) > SYNC_PAYLOAD_DEPTH_MAX) return 0;
     {
         const char *text = json_string(json_member(payload, "text"));
         if (text && strlen(text) > SYNC_PAYLOAD_CAP) return 0;
@@ -337,8 +366,13 @@ int h_sync_pull(struct mg_connection *c, void *app) {
         if (mg_get_var(ri->query_string, strlen(ri->query_string), "after",
                        after_s, sizeof after_s) >= 0) after = atol(after_s);
     }
+    if (after < 0) after = 0;
     if (!nid_ok(world)) {
         send_json_error(c, 400, "Bad Request", "world (nid) required");
+        return 400;
+    }
+    if (!world_known(db, world)) {
+        send_json_error(c, 400, "Bad Request", "unknown world");
         return 400;
     }
 
@@ -363,7 +397,7 @@ int h_sync_pull(struct mg_connection *c, void *app) {
             jw_key(&w, "entity_kind"); jw_str(&w, evs[i].entity_kind);
             jw_key(&w, "entity_nid");  jw_str(&w, evs[i].entity_nid);
             jw_key(&w, "op");          jw_str(&w, evs[i].op);
-            jw_key(&w, "payload");     jw_raw(&w, evs[i].payload);
+            jw_key(&w, "payload");     if (evs[i].payload && evs[i].payload[0]) jw_raw(&w, evs[i].payload); else jw_raw(&w, "{}");
             jw_obj_close(&w);
         }
         jw_arr_close(&w);
