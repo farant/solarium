@@ -26,4 +26,17 @@ int  srv_auth_throttle_ok   (SrvDb *db, const char *ip);
 void srv_auth_throttle_fail (SrvDb *db, const char *ip);
 void srv_auth_throttle_clear(SrvDb *db, const char *ip);
 
+/* Device tokens (spec §10): long-lived bearer tokens for the app's sync,
+   bound to (user, machine tag), revocable per device, distinct from web
+   sessions. Same opaque-hashed-token scheme. Return contract (also now
+   srv_auth_login's): >0 uid, 0 bad credentials, -1 internal error. */
+long srv_auth_device_create(SrvDb *db, const char *user, const char *pass,
+                            const char *machine, const char *name,
+                            char token_out[SRV_TOKEN_CHARS + 1]);
+long srv_auth_device_user(SrvDb *db, const char *token, char machine_out[64]);
+
+/* Housekeeping: drop expired sessions + lapsed login_attempts rows. Called
+   at server boot and after each successful device auth. */
+void srv_auth_sweep(SrvDb *db);
+
 #endif /* SRV_AUTH_H */

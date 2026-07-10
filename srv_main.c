@@ -158,6 +158,10 @@ static int h_login_post(struct mg_connection *c, SrvApp *app) {
     if (mg_get_var(body, (size_t)n, "pass", pass, sizeof pass) < 0) pass[0] = 0;
 
     uid = srv_auth_login(&app->db, user, pass, token);
+    if (uid < 0) {
+        send_error_page(c, 500, "Internal Server Error", "Login unavailable.");
+        return 500;
+    }
     if (uid == 0) {
         srv_auth_throttle_fail(&app->db, tkey);
         sb_init(&b);

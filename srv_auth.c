@@ -64,25 +64,28 @@ long srv_auth_login(SrvDb *db, const char *name, const char *password,
     sqlite3_stmt *st = NULL;
     sol_u32 iters = SRV_PBKDF2_ITERS;
     long uid = 0, now;
+    long fail = -1;
     int found = 0;
 
     /* fetch credentials under the lock… */
     srv_db_wlock(db);
     if (sqlite3_prepare_v2(db->w,
             "SELECT id,pw_salt,pw_hash,pw_iters FROM users WHERE name=?",
-            -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
-        if (sqlite3_step(st) == SQLITE_ROW
-            && sqlite3_column_bytes(st, 1) == 16
-            && sqlite3_column_bytes(st, 2) == 32) {
-            uid = (long)sqlite3_column_int64(st, 0);
-            memcpy(salt, sqlite3_column_blob(st, 1), 16);
-            memcpy(stored, sqlite3_column_blob(st, 2), 32);
-            iters = (sol_u32)sqlite3_column_int64(st, 3);
-            found = 1;
-        }
-        sqlite3_finalize(st);
+            -1, &st, NULL) != SQLITE_OK) {
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
     }
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW
+        && sqlite3_column_bytes(st, 1) == 16
+        && sqlite3_column_bytes(st, 2) == 32) {
+        uid = (long)sqlite3_column_int64(st, 0);
+        memcpy(salt, sqlite3_column_blob(st, 1), 16);
+        memcpy(stored, sqlite3_column_blob(st, 2), 32);
+        iters = (sol_u32)sqlite3_column_int64(st, 3);
+        found = 1;
+    }
+    sqlite3_finalize(st);
     srv_db_wunlock(db);
 
     /* …but run the slow KDF OUTSIDE it: at 600k iterations it takes real
@@ -105,14 +108,20 @@ long srv_auth_login(SrvDb *db, const char *name, const char *password,
     st = NULL;
     if (sqlite3_prepare_v2(db->w,
             "INSERT INTO sessions(token_hash,user_id,created_at,expires_at)"
-            " VALUES(?,?,?,?)", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
-        sqlite3_bind_int64(st, 2, (sqlite3_int64)uid);
-        sqlite3_bind_int64(st, 3, (sqlite3_int64)now);
-        sqlite3_bind_int64(st, 4, (sqlite3_int64)(now + SESSION_TTL));
-        if (sqlite3_step(st) != SQLITE_DONE) uid = 0;
+            " VALUES(?,?,?,?)", -1, &st, NULL) != SQLITE_OK) {
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
+    }
+    sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)uid);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)now);
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)(now + SESSION_TTL));
+    if (sqlite3_step(st) != SQLITE_DONE) {
         sqlite3_finalize(st);
-    } else uid = 0;
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
+    }
+    sqlite3_finalize(st);
     srv_db_wunlock(db);
     return uid;
 }
@@ -218,6 +227,150 @@ void srv_auth_throttle_clear(SrvDb *db, const char *ip) {
     if (sqlite3_prepare_v2(db->w, "DELETE FROM login_attempts WHERE ip=?",
                            -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, ip, -1, SQLITE_STATIC);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    srv_db_wunlock(db);
+}
+
+long srv_auth_device_create(SrvDb *db, const char *user, const char *pass,
+                            const char *machine, const char *name,
+                            char token_out[SRV_TOKEN_CHARS + 1]) {
+    static const unsigned char DUMMY_SALT[16] = {0};
+    unsigned char salt[16], stored[32], calc[32], raw[32], th[32];
+    sqlite3_stmt *st = NULL;
+    sol_u32 iters = SRV_PBKDF2_ITERS;
+    long uid = 0, now;
+    long fail = -1;
+    int found = 0;
+    char machine_cap[64], name_cap[64];
+
+    if (!machine || !machine[0]) return 0;
+    strncpy(machine_cap, machine, sizeof machine_cap - 1);
+    machine_cap[sizeof machine_cap - 1] = 0;
+    strncpy(name_cap, name ? name : "", sizeof name_cap - 1);
+    name_cap[sizeof name_cap - 1] = 0;
+
+    /* fetch credentials under the lock… */
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w,
+            "SELECT id,pw_salt,pw_hash,pw_iters FROM users WHERE name=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
+    }
+    sqlite3_bind_text(st, 1, user, -1, SQLITE_STATIC);
+    if (sqlite3_step(st) == SQLITE_ROW
+        && sqlite3_column_bytes(st, 1) == 16
+        && sqlite3_column_bytes(st, 2) == 32) {
+        uid = (long)sqlite3_column_int64(st, 0);
+        memcpy(salt, sqlite3_column_blob(st, 1), 16);
+        memcpy(stored, sqlite3_column_blob(st, 2), 32);
+        iters = (sol_u32)sqlite3_column_int64(st, 3);
+        found = 1;
+    }
+    sqlite3_finalize(st);
+    srv_db_wunlock(db);
+
+    /* run the slow KDF OUTSIDE the lock */
+    if (!found) {
+        sha256_pbkdf2(pass, strlen(pass), DUMMY_SALT, 16, iters, calc, 32);
+        return 0;
+    }
+    sha256_pbkdf2(pass, strlen(pass), salt, 16, iters, calc, 32);
+    if (!sha256_ct_equal(calc, stored, 32)) return 0;
+
+    /* mint the device token: token to the caller, only its hash at rest */
+    srv_rand_bytes(raw, sizeof raw);
+    b64url_encode(raw, sizeof raw, token_out);       /* exactly 43 chars */
+    sha256(token_out, SRV_TOKEN_CHARS, th);
+    now = (long)time(NULL);
+
+    srv_db_wlock(db);
+    st = NULL;
+    if (sqlite3_prepare_v2(db->w,
+            "INSERT INTO device_tokens(token_hash,user_id,machine,name,created_at,last_seen)"
+            " VALUES(?,?,?,?,?,?)", -1, &st, NULL) != SQLITE_OK) {
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
+    }
+    sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)uid);
+    sqlite3_bind_text(st, 3, machine_cap, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 4, name_cap, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(st, 5, (sqlite3_int64)now);
+    sqlite3_bind_int64(st, 6, (sqlite3_int64)now);
+    if (sqlite3_step(st) != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        srv_db_wunlock(db);
+        return fail;   /* -1 on internal failure */
+    }
+    sqlite3_finalize(st);
+    srv_db_wunlock(db);
+    return uid;
+}
+
+long srv_auth_device_user(SrvDb *db, const char *token, char machine_out[64]) {
+    unsigned char th[32];
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    size_t tl = strlen(token);
+    long uid = 0;
+
+    if (tl != SRV_TOKEN_CHARS) return 0;
+    sha256(token, tl, th);
+
+    r = srv_db_ropen(db);
+    if (!r) return 0;
+    if (sqlite3_prepare_v2(r,
+            "SELECT user_id,machine FROM device_tokens WHERE token_hash=?",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            uid = (long)sqlite3_column_int64(st, 0);
+            if (machine_out) {
+                const char *m = (const char *)sqlite3_column_text(st, 1);
+                strncpy(machine_out, m ? m : "", 63);
+                machine_out[63] = 0;
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    srv_db_rclose(r);
+
+    if (uid > 0) {
+        /* update last_seen under write lock */
+        sqlite3_stmt *st_upd = NULL;
+        srv_db_wlock(db);
+        if (sqlite3_prepare_v2(db->w,
+                "UPDATE device_tokens SET last_seen = ? WHERE token_hash = ?",
+                -1, &st_upd, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(st_upd, 1, (sqlite3_int64)time(NULL));
+            sqlite3_bind_blob(st_upd, 2, th, 32, SQLITE_STATIC);
+            sqlite3_step(st_upd);
+            sqlite3_finalize(st_upd);
+        }
+        srv_db_wunlock(db);
+    }
+
+    return uid;
+}
+
+void srv_auth_sweep(SrvDb *db) {
+    sqlite3_stmt *st = NULL;
+    srv_db_wlock(db);
+    /* delete expired sessions */
+    if (sqlite3_prepare_v2(db->w,
+            "DELETE FROM sessions WHERE expires_at <= strftime('%s','now')",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    /* delete lapsed throttle rows (900 is THROTTLE_WINDOW) */
+    st = NULL;
+    if (sqlite3_prepare_v2(db->w,
+            "DELETE FROM login_attempts WHERE window_start + 900 < strftime('%s','now')",
+            -1, &st, NULL) == SQLITE_OK) {
         sqlite3_step(st);
         sqlite3_finalize(st);
     }
