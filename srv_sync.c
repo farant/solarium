@@ -10,6 +10,7 @@
 
 #include <civetweb.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -40,13 +41,14 @@ static void send_json_error(struct mg_connection *c, int status,
     jw_free(&w);
 }
 
-/* read up to cap bytes; returns length, or -1 if the body exceeds cap */
+/* read up to cap bytes from the request body; caller must allocate buf[cap+1].
+   Returns byte count on success (buf[n] is NUL-terminated), -1 if body > cap. */
 static int read_body(struct mg_connection *c, char *buf, int cap) {
     char probe[1];
     int n = 0, r = 0;
     while (n < cap && (r = mg_read(c, buf + n, (size_t)(cap - n))) > 0) n += r;
     if (n == cap && mg_read(c, probe, 1) > 0) return -1;
-    buf[n < cap ? n : cap - 1] = 0;   /* NUL for json_parse; body is text */
+    buf[n] = 0;   /* NUL-terminate; caller allocates cap+1 */
     return n;
 }
 
@@ -74,7 +76,7 @@ static int nid_ok(const char *s) {
 
 int h_auth_device(struct mg_connection *c, void *app) {
     SrvDb *db = srv_app_db(app);
-    char body[4096];
+    char body[4097];
     char token[SRV_TOKEN_CHARS + 1];
     char tkey[64];
     JsonValue *v = NULL;
@@ -89,7 +91,7 @@ int h_auth_device(struct mg_connection *c, void *app) {
         return 429;
     }
 
-    n = read_body(c, body, (int)sizeof body);
+    n = read_body(c, body, 4096);
     if (n < 0) { send_json_error(c, 413, "Payload Too Large", "body too large"); return 413; }
     v = json_parse(body);
     user    = json_string(json_member(v, "user"));
@@ -128,7 +130,7 @@ int h_auth_device(struct mg_connection *c, void *app) {
 
 int h_worlds(struct mg_connection *c, void *app) {
     SrvDb *db = srv_app_db(app);
-    char body[4096];
+    char body[4097];
     char machine[64];
     JsonValue *v = NULL;
     const char *world_id, *name;
@@ -138,7 +140,7 @@ int h_worlds(struct mg_connection *c, void *app) {
     uid = bearer_device(c, db, machine);
     if (uid == 0) { send_json_error(c, 401, "Unauthorized", "device token required"); return 401; }
 
-    n = read_body(c, body, (int)sizeof body);
+    n = read_body(c, body, 4096);
     if (n < 0) { send_json_error(c, 413, "Payload Too Large", "body too large"); return 413; }
     v = json_parse(body);
     world_id = json_string(json_member(v, "world_id"));
@@ -180,16 +182,195 @@ int h_worlds(struct mg_connection *c, void *app) {
     return 200;
 }
 
-/* ---- Task 5 stubs ------------------------------------------------------- */
-
-int h_sync_push(struct mg_connection *c, void *app) {
-    (void)app;
-    send_json_error(c, 501, "Not Implemented", "not yet");
-    return 501;
+/* returns 1 if world_id is registered in the worlds table */
+static int world_known(SrvDb *db, const char *world_id) {
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    r = srv_db_ropen(db);
+    if (!r) return 0;
+    if (sqlite3_prepare_v2(r,
+            "SELECT 1 FROM worlds WHERE world_id=? LIMIT 1",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, world_id, -1, SQLITE_STATIC);
+        found = (sqlite3_step(st) == SQLITE_ROW);
+        sqlite3_finalize(st);
+    }
+    srv_db_rclose(r);
+    return found;
 }
 
+/* ---- op validation (exported for srv_sync_test) -------------------------- */
+
+int sync_op_valid(const JsonValue *op) {
+    const char *client_op, *kind, *nid, *o;
+    const JsonValue *payload;
+    if (!op || op->type != JSON_OBJECT) return 0;
+    client_op = json_string(json_member(op, "client_op"));
+    kind      = json_string(json_member(op, "entity_kind"));
+    nid       = json_string(json_member(op, "entity_nid"));
+    o         = json_string(json_member(op, "op"));
+    payload   = json_member(op, "payload");
+    if (!client_op || !nid_ok(client_op)) return 0;
+    if (!nid || !nid_ok(nid)) return 0;
+    if (!kind || (strcmp(kind, "board") != 0 && strcmp(kind, "card") != 0)) return 0;
+    if (!o || (strcmp(o, "create") != 0 && strcmp(o, "update") != 0
+            && strcmp(o, "delete") != 0)) return 0;
+    if (!payload || payload->type != JSON_OBJECT) return 0;
+    /* payload size cap: bound the text field (the only unbounded one) and
+       member count instead of re-serializing */
+    if (json_count(payload) > 64) return 0;
+    {
+        const char *text = json_string(json_member(payload, "text"));
+        if (text && strlen(text) > SYNC_PAYLOAD_CAP) return 0;
+        text = json_string(json_member(payload, "title"));
+        if (text && strlen(text) > 1024) return 0;
+    }
+    return 1;
+}
+
+/* ---- POST /sync/push ----------------------------------------------------- */
+
+int h_sync_push(struct mg_connection *c, void *app) {
+    SrvDb *db = srv_app_db(app);
+    char machine[64];
+    char *body;
+    JsonValue *v = NULL;
+    const JsonValue *ops;
+    const char *world_id;
+    long uid, last_id = 0;
+    sol_u32 i, nops;
+    int n;
+
+    uid = bearer_device(c, db, machine);
+    if (uid == 0) { send_json_error(c, 401, "Unauthorized", "device token required"); return 401; }
+
+    body = (char *)malloc(SYNC_BODY_CAP + 1);
+    if (!body) { send_json_error(c, 500, "Internal Server Error", "oom"); return 500; }
+    n = read_body(c, body, SYNC_BODY_CAP);
+    if (n < 0) { free(body); send_json_error(c, 413, "Payload Too Large", "body too large"); return 413; }
+
+    v = json_parse(body);
+    free(body);
+    world_id = json_string(json_member(v, "world_id"));
+    ops      = json_member(v, "ops");
+    if (!world_id || !nid_ok(world_id) || !ops || ops->type != JSON_ARRAY
+        || json_count(ops) > SYNC_OPS_MAX) {
+        json_free(v);
+        send_json_error(c, 400, "Bad Request", "world_id + ops[<=100] required");
+        return 400;
+    }
+    if (!world_known(db, world_id)) {
+        json_free(v);
+        send_json_error(c, 400, "Bad Request", "unknown world");
+        return 400;
+    }
+
+    nops = json_count(ops);
+    /* validate ALL before appending ANY (all-or-nothing per request) */
+    for (i = 0; i < nops; i++) {
+        if (!sync_op_valid(json_index((JsonValue *)ops, i))) {
+            json_free(v);
+            send_json_error(c, 400, "Bad Request", "invalid op in batch");
+            return 400;
+        }
+    }
+
+    for (i = 0; i < nops; i++) {
+        const JsonValue *op = json_index((JsonValue *)ops, i);
+        SrvEventIn ev;
+        JsonW pw;
+        long id = 0;
+        memset(&ev, 0, sizeof ev);
+        ev.actor_id      = uid;
+        ev.origin_device = machine;
+        ev.world_id      = world_id;
+        ev.client_op     = json_string(json_member(op, "client_op"));
+        ev.entity_kind   = json_string(json_member(op, "entity_kind"));
+        ev.entity_nid    = json_string(json_member(op, "entity_nid"));
+        ev.op            = json_string(json_member(op, "op"));
+        /* re-serialize the payload subtree via the writer so the stored text
+           is exactly one canonical JSON object */
+        jw_init(&pw);
+        json_write_value(&pw, json_member(op, "payload"));
+        ev.payload = jw_cstr(&pw);
+        if (srv_events_append(db, &ev, &id) != 0) {
+            jw_free(&pw);
+            json_free(v);
+            send_json_error(c, 500, "Internal Server Error", "append failed");
+            return 500;
+        }
+        jw_free(&pw);
+        if (id > last_id) last_id = id;
+    }
+    json_free(v);
+
+    {
+        JsonW w;
+        jw_init(&w);
+        jw_obj_open(&w);
+        jw_key(&w, "cursor"); jw_num_long(&w, last_id);
+        jw_obj_close(&w);
+        send_json(c, 200, "OK", &w);
+        jw_free(&w);
+    }
+    return 200;
+}
+
+/* ---- GET /sync/pull ------------------------------------------------------ */
+
 int h_sync_pull(struct mg_connection *c, void *app) {
-    (void)app;
-    send_json_error(c, 501, "Not Implemented", "not yet");
-    return 501;
+    SrvDb *db = srv_app_db(app);
+    const struct mg_request_info *ri = mg_get_request_info(c);
+    char machine[64], world[NID_LEN + 8], after_s[24];
+    SrvEventOut *evs = NULL;
+    long uid, after = 0, cursor;
+    int count = 0, i;
+
+    uid = bearer_device(c, db, machine);
+    if (uid == 0) { send_json_error(c, 401, "Unauthorized", "device token required"); return 401; }
+
+    world[0] = 0; after_s[0] = 0;
+    if (ri->query_string) {
+        if (mg_get_var(ri->query_string, strlen(ri->query_string), "world",
+                       world, sizeof world) < 0) world[0] = 0;
+        if (mg_get_var(ri->query_string, strlen(ri->query_string), "after",
+                       after_s, sizeof after_s) >= 0) after = atol(after_s);
+    }
+    if (!nid_ok(world)) {
+        send_json_error(c, 400, "Bad Request", "world (nid) required");
+        return 400;
+    }
+
+    if (srv_events_after(db, world, after, SYNC_PULL_MAX, &evs, &count) != 0) {
+        send_json_error(c, 500, "Internal Server Error", "query failed");
+        return 500;
+    }
+    cursor = count > 0 ? evs[count - 1].id : after;
+
+    {
+        JsonW w;
+        jw_init(&w);
+        jw_obj_open(&w);
+        jw_key(&w, "cursor"); jw_num_long(&w, cursor);
+        jw_key(&w, "events"); jw_arr_open(&w);
+        for (i = 0; i < count; i++) {
+            jw_obj_open(&w);
+            jw_key(&w, "id");          jw_num_long(&w, evs[i].id);
+            jw_key(&w, "ts");          jw_num_long(&w, evs[i].ts);
+            jw_key(&w, "actor");       jw_num_long(&w, evs[i].actor_id);
+            jw_key(&w, "origin");      jw_str(&w, evs[i].origin_device);
+            jw_key(&w, "entity_kind"); jw_str(&w, evs[i].entity_kind);
+            jw_key(&w, "entity_nid");  jw_str(&w, evs[i].entity_nid);
+            jw_key(&w, "op");          jw_str(&w, evs[i].op);
+            jw_key(&w, "payload");     jw_raw(&w, evs[i].payload);
+            jw_obj_close(&w);
+        }
+        jw_arr_close(&w);
+        jw_obj_close(&w);
+        send_json(c, 200, "OK", &w);
+        jw_free(&w);
+    }
+    srv_events_free(evs, count);
+    return 200;
 }

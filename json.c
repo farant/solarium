@@ -436,3 +436,29 @@ void jw_raw(JsonW *w, const char *json) {
     jw_value_end(w);
 }
 const char *jw_cstr(const JsonW *w) { return w->buf; }
+
+/* ---- DOM -> JsonW bridge ------------------------------------------------- */
+
+void json_write_value(JsonW *w, const JsonValue *v) {
+    sol_u32 i;
+    if (!v) { jw_null(w); return; }
+    switch (v->type) {
+    case JSON_NULL:   jw_null(w); break;
+    case JSON_BOOL:   jw_bool(w, v->u.boolean); break;
+    case JSON_NUMBER: jw_num_double(w, v->u.number); break;
+    case JSON_STRING: jw_str(w, v->u.string); break;
+    case JSON_ARRAY:
+        jw_arr_open(w);
+        for (i = 0; i < v->u.array.count; i++) json_write_value(w, v->u.array.items[i]);
+        jw_arr_close(w);
+        break;
+    case JSON_OBJECT:
+        jw_obj_open(w);
+        for (i = 0; i < v->u.object.count; i++) {
+            jw_key(w, v->u.object.members[i].key);
+            json_write_value(w, v->u.object.members[i].value);
+        }
+        jw_obj_close(w);
+        break;
+    }
+}

@@ -62,6 +62,22 @@ if [ "$MODE" = "srveventstest" ]; then
     exit 0
 fi
 
+# Build + run the sync op-validation test under the sanitizers. Links
+# civetweb.o because srv_sync.c references mg_* symbols; main never starts
+# a server. Sources mirror the server build minus srv_main.c + srv_web.c.
+if [ "$MODE" = "srvsynctest" ]; then
+    vendor_objs
+    clang -std=c11 -g -O1 -fno-omit-frame-pointer \
+        -fsanitize=address,undefined \
+        -Wall -Wextra -isystem vendor \
+        srv_sync.c srv_db.c srv_events.c srv_auth.c srv_rand.c sha256.c b64.c json.c nid.c \
+        srv_sync_test.c vendor/sqlite3.o vendor/civetweb.o \
+        -lpthread -lm \
+        -o srv_sync_test
+    echo "built ./srv_sync_test (ASan + UBSan) — run it; sanitizers report on stderr"
+    exit 0
+fi
+
 # Build + run the server auth layer test under the sanitizers. Tests users
 # (PBKDF2), sessions (bearer tokens), and per-IP login throttle. Same flags
 # and link model as srvdbtest.

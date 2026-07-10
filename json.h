@@ -64,4 +64,8 @@ void        jw_null(JsonW *w);
 void        jw_raw(JsonW *w, const char *json);     /* verbatim splice (pre-validated JSON) */
 const char *jw_cstr(const JsonW *w);                /* w->buf */
 
+/* DOM -> JsonW: recursively serialize a parsed JsonValue back into a writer.
+   NULL v emits "null". Used to canonicalize payload subtrees. */
+void json_write_value(JsonW *w, const JsonValue *v);
+
 #endif /* JSON_H */

@@ -73,6 +73,30 @@ static int test_writer(void) {
         json_free(v);
     }
     jw_free(&w);
+
+    /* json_write_value: parse a nested doc, emit via write_value, re-parse */
+    {
+        const char *nested = "{\"a\":1,\"b\":[true,null,\"hi\"],\"c\":{\"d\":-2.5}}";
+        JsonValue *src = json_parse(nested);
+        JsonValue *dst;
+        jw_init(&w);
+        json_write_value(&w, src);
+        dst = json_parse(jw_cstr(&w));
+        if (!dst
+            || json_number(json_member(dst, "a"), 0) != 1.0
+            || json_count(json_member(dst, "b")) != 3
+            || !json_bool(json_index(json_member(dst, "b"), 0), SOL_FALSE)
+            || json_index(json_member(dst, "b"), 1)->type != JSON_NULL
+            || strcmp(json_string(json_index(json_member(dst, "b"), 2)), "hi") != 0
+            || json_number(json_member(json_member(dst, "c"), "d"), 0) != -2.5) {
+            printf("FAIL json_write_value roundtrip\n");
+            ok = 0;
+        } else printf("ok   json_write_value roundtrip\n");
+        json_free(src);
+        json_free(dst);
+        jw_free(&w);
+    }
+
     return ok;
 }
 

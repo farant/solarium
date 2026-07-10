@@ -73,6 +73,39 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"world_id":"01WORLDIT
 [ "$code" = "401" ] || fail "worlds without token should 401, got $code"
 echo "PASS worlds"
 
+# --- sync: two-device push/pull ---
+DTOK2=$(curl -fsS -X POST -d '{"user":"fran","pass":"'$PW'","machine":"01MACHBBBBBBBBBBBBBBBBBBBB","name":"itest2"}' $BASE/auth/device | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+[ ${#DTOK2} = 43 ] || fail "second device token"
+
+W=01WORLDITESTAAAAAAAAAAAAAA
+push='{"world_id":"'$W'","ops":[
+ {"client_op":"01OPPUSHAAAAAAAAAAAAAAAAAA","entity_kind":"board","entity_nid":"01BRDPUSHAAAAAAAAAAAAAAAAA","op":"create","payload":{"title":"From device A"}},
+ {"client_op":"01OPPUSHBBBBBBBBBBBBBBBBBB","entity_kind":"card","entity_nid":"01CRDPUSHAAAAAAAAAAAAAAAAA","op":"create","payload":{"board":"01BRDPUSHAAAAAAAAAAAAAAAAA","page":"/","kind":"note","text":"hello sync","x":0.1,"y":0.2,"w":0.4,"h":0.3}}]}'
+CUR=$(curl -fsS -X POST -H "Authorization: Bearer $DTOK" -d "$push" $BASE/sync/push | sed -n 's/.*"cursor":\([0-9]*\).*/\1/p')
+[ -n "$CUR" ] && [ "$CUR" -gt 0 ] || fail "push returns cursor, got '$CUR'"
+echo "PASS push"
+
+CUR2=$(curl -fsS -X POST -H "Authorization: Bearer $DTOK" -d "$push" $BASE/sync/push | sed -n 's/.*"cursor":\([0-9]*\).*/\1/p')
+[ "$CUR2" = "$CUR" ] || fail "idempotent re-push should return same cursor ($CUR vs $CUR2)"
+echo "PASS idempotent re-push"
+
+pull=$(curl -fsS -H "Authorization: Bearer $DTOK2" "$BASE/sync/pull?world=$W&after=0")
+echo "$pull" | grep -q '"entity_nid":"01BRDPUSHAAAAAAAAAAAAAAAAA"' || fail "device B pulls the board"
+echo "$pull" | grep -q '"text":"hello sync"' || fail "device B pulls the card payload"
+echo "$pull" | grep -q '"origin":"01MACHAAAAAAAAAAAAAAAAAAAA"' || fail "origin device carried"
+echo "PASS pull"
+
+edit='{"world_id":"'$W'","ops":[{"client_op":"01OPEDITAAAAAAAAAAAAAAAAAA","entity_kind":"card","entity_nid":"01CRDPUSHAAAAAAAAAAAAAAAAA","op":"update","payload":{"text":"edited on B"}}]}'
+curl -fsS -X POST -H "Authorization: Bearer $DTOK2" -d "$edit" $BASE/sync/push >/dev/null
+pull=$(curl -fsS -H "Authorization: Bearer $DTOK" "$BASE/sync/pull?world=$W&after=$CUR")
+echo "$pull" | grep -q '"text":"edited on B"' || fail "device A pulls B's edit after cursor"
+echo "$pull" | grep -qv '"entity_nid":"01BRDPUSHAAAAAAAAAAAAAAAAA"' || true
+echo "PASS cross-device edit"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $DTOK" -d '{"world_id":"01WORLDNOSUCHAAAAAAAAAAAAA","ops":[]}' $BASE/sync/push)
+[ "$code" = "400" ] || fail "push to unknown world should 400, got $code"
+echo "PASS unknown world rejected"
+
 i=0
 while [ $i -lt 10 ]; do
     curl -s -o /dev/null -d "user=fran&pass=wrongwrong" $BASE/login

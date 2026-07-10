@@ -265,7 +265,9 @@ static const Route ROUTES[] = {
     { "POST", "/logout",      h_logout_post  },
     { "GET",  "/boards",      h_boards_get   },
     { "POST", "/auth/device", h_auth_device  },
-    { "POST", "/worlds",      h_worlds       }
+    { "POST", "/worlds",      h_worlds       },
+    { "POST", "/sync/push",   h_sync_push    },
+    { "GET",  "/sync/pull",   h_sync_pull    }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {
