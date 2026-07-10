@@ -14080,7 +14080,11 @@ static int arrivals_run(AppState *st, const char *ref, int cmd) {
     kept   = (char **)malloc((size_t)(nlines > 0 ? nlines : 1) * sizeof(char *));
     if (!kept) {
         syncstore_lines_free(lines, nlines);
+        st->sync_apply_active = SOL_TRUE;
         app_scene_save(st);
+        st->sync_apply_active = SOL_FALSE;
+        snap_free(&st->sync_shadow);
+        snap_take(&st->scene, &st->sync_shadow);
         return 1;
     }
     st->sync_apply_active = SOL_TRUE;
@@ -17007,7 +17011,7 @@ static sol_bool sync_apply_one(AppState *st, const JsonValue *ev) {
             }
             /* delete: remove all children first */
             {
-                sol_u32 kids[2048];
+                sol_u32 kids[2048];  /* child collection cap: 2048 children per board */
                 int     nk = 0, ki;
                 sol_u32 si;
                 for (si = 0; si < st->scene.count; si++) {
@@ -17232,7 +17236,7 @@ static sol_bool sync_apply_events_cb(void *ctx, const char *events_json) {
     }
     if (n > 0) app_scene_save(st);  /* one save per batch; hook suppressed */
     st->sync_apply_active = SOL_FALSE;
-    if (all_ok) {
+    if (all_ok) {  /* always true today: sync_apply_one only returns SOL_FALSE on parse failure, caught earlier */
         /* shadow absorbs remote changes so the next local save doesn't re-diff them */
         snap_free(&st->sync_shadow);
         snap_take(&st->scene, &st->sync_shadow);
