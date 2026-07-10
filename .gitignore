@@ -70,6 +70,7 @@ vendor/*.o
 /srv_*_test.db*
 /srv_itest.db*
 /srv_itest.cookies
+/dup_err.txt
 /solsrv.db*
 /syncstore_test
 syncstore_test_dir/

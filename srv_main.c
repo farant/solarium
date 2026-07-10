@@ -16,6 +16,7 @@
 #include "srv_auth.h"
 #include "srv_web.h"
 #include "srv_sync.h"
+#include "srv_net.h"
 #include "nid.h"
 
 struct SrvApp {
@@ -299,16 +300,38 @@ int main(int argc, char **argv) {
     const char *opts[8];
     int i, n = 0;
 
+    int p_given = 0;
+
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) port = argv[++i];
+        if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) { port = argv[++i]; p_given = 1; }
         else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) dbpath = argv[++i];
         else if (strcmp(argv[i], "-s") == 0) app.secure_cookies = 1;
         else if (strcmp(argv[i], "--adduser") == 0 && i + 1 < argc) adduser = argv[++i];
         else if (strcmp(argv[i], "--seed") == 0) seed = 1;
         else {
             fprintf(stderr, "usage: solsrv [-p host:port] [-d dbfile] [-s]"
-                            " [--adduser name] [--seed]\n");
+                            " [--adduser name] [--seed]\n"
+                            "  -p wins over the PORT env var wins over the "
+                            "127.0.0.1:8080 default.\n"
+                            "  PORT may be a bare port (bound on loopback) or a "
+                            "full host:port.\n");
             return 2;
+        }
+    }
+
+    /* PORT env var: a fallback when -p is absent. A bare number binds on
+       loopback (never a non-loopback default); a value with a ':' is used
+       verbatim so container platforms that inject host:port also work. */
+    if (!p_given) {
+        const char *env = getenv("PORT");
+        if (env && env[0]) {
+            if (strchr(env, ':')) {
+                port = env;
+            } else {
+                static char envport[128];
+                sprintf(envport, "127.0.0.1:%.100s", env);
+                port = envport;
+            }
         }
     }
 
@@ -381,6 +404,17 @@ int main(int argc, char **argv) {
         printf("seeded 2 boards\n");
         srv_db_close(&app.db);
         return 0;
+    }
+
+    /* Refuse to start if the port is already served — otherwise macOS's
+       SO_REUSEADDR (set by CivetWeb) lets solsrv co-bind and requests split
+       across both servers. Fail loudly instead. */
+    if (srv_port_in_use(port)) {
+        fprintf(stderr,
+                "solsrv: %s is already in use — another server is listening there.\n"
+                "Refusing to start (the port would otherwise be silently shared).\n"
+                "Choose another: -p host:port, or set the PORT env var.\n", port);
+        return 1;
     }
 
     if (srv_db_open(&app.db, dbpath) != 0) return 1;

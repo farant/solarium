@@ -18,13 +18,22 @@ printf '%s' "$PW" | ./solsrv -d "$DB" --adduser fran
 
 ./solsrv -p 127.0.0.1:$PORT -d "$DB" &
 SRV=$!
-trap 'kill $SRV 2>/dev/null || true; rm -f "$JAR"' EXIT
+trap 'kill $SRV 2>/dev/null || true; rm -f "$JAR" dup_err.txt' EXIT
 sleep 1
 
 fail() { echo "FAIL: $1"; exit 1; }
 
 [ "$(curl -fsS $BASE/health)" = "ok" ] || fail "health"
 echo "PASS health"
+
+# a second solsrv on the same port must REFUSE (not silently co-bind, which
+# macOS SO_REUSEADDR would otherwise allow) — see srv_net.c
+if ./solsrv -p 127.0.0.1:$PORT -d "$DB" 2>dup_err.txt; then
+    fail "second solsrv on the in-use port should have refused to start"
+fi
+grep -q 'already in use' dup_err.txt || fail "port-in-use refusal message missing"
+rm -f dup_err.txt
+echo "PASS port-in-use refusal"
 
 code=$(curl -s -o /dev/null -w '%{http_code}' $BASE/boards)
 [ "$code" = "302" ] || fail "unauth /boards should 302, got $code"
