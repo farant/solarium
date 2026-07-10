@@ -73,3 +73,4 @@ vendor/*.o
 /solsrv.db*
 /syncstore_test
 syncstore_test_dir/
+/sync_snap_test

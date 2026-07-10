@@ -91,6 +91,19 @@ if [ "$MODE" = "syncstoretest" ]; then
     exit 0
 fi
 
+# Build + run the snapshot+diff core test under the sanitizers. Links the
+# scene spine (headless, no GL) + json.c + nid.c for the pure sync_snap TU.
+# Link list mirrors scenetest + adds sync_snap.c and json.c.
+if [ "$MODE" = "syncsnaptest" ]; then
+    clang -std=c11 -g -O1 -fno-omit-frame-pointer \
+        -fsanitize=address,undefined \
+        -Wall -Wextra \
+        sync_snap.c scene.c material.c scene_io.c mesh.c flora.c rock.c gothic.c sweep.c texgen.c mirror.c platform_fs.c component.c particles.c nid.c stml.c sol_math.c json.c sync_snap_test.c \
+        -o sync_snap_test
+    echo "built ./sync_snap_test (ASan + UBSan) — run it; sanitizers report on stderr"
+    exit 0
+fi
+
 # Build + run the server auth layer test under the sanitizers. Tests users
 # (PBKDF2), sessions (bearer tokens), and per-IP login throttle. Same flags
 # and link model as srvdbtest.
@@ -128,7 +141,7 @@ if [ "$MODE" = "c89check" ]; then
     # sources exceed that, so we allow overlength strings — all other C89
     # constraints stay strict.
     clang -std=c89 -pedantic-errors -Werror -Wall -Wextra -Wno-overlength-strings \
-        -fsyntax-only $GLFW_CFLAGS -isystem vendor main.c rhi_gl.c mesh.c flora.c rock.c gothic.c sweep.c texgen.c mesh_gpu.c ui.c text.c wtext.c wtcache.c tmcache.c scene.c mirror.c material.c mapmath.c scene_io.c stml.c nid.c sol_math.c camera.c collide.c bvh.c asset.c component.c particles.c synth.c wav.c mixer.c reverb.c skel.c json.c glb.c fuzzy.c browser.c palette.c route.c editor.c descend.c workspace.c furniture.c inventory.c boardpage.c caret.c diskpath.c multiselect.c widget.c app_synth.c syncstore.c srv_db.c srv_events.c srv_auth.c srv_sync.c srv_main.c srv_web.c sha256.c b64.c
+        -fsyntax-only $GLFW_CFLAGS -isystem vendor main.c rhi_gl.c mesh.c flora.c rock.c gothic.c sweep.c texgen.c mesh_gpu.c ui.c text.c wtext.c wtcache.c tmcache.c scene.c mirror.c material.c mapmath.c scene_io.c stml.c nid.c sol_math.c camera.c collide.c bvh.c asset.c component.c particles.c synth.c wav.c mixer.c reverb.c skel.c json.c glb.c fuzzy.c browser.c palette.c route.c editor.c descend.c workspace.c furniture.c inventory.c boardpage.c caret.c diskpath.c multiselect.c widget.c app_synth.c syncstore.c sync_snap.c srv_db.c srv_events.c srv_auth.c srv_sync.c srv_main.c srv_web.c sha256.c b64.c
     echo "c89check: PASS — all sources are C89-pedantic clean"
     # Shader twin-lint: both backends bind uniforms BY NAME (GL:
     # glGetUniformLocation; Metal: struct-member reflection + u-named texture
