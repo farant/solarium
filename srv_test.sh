@@ -13,15 +13,17 @@ PW=hunter2boogaloo
 rm -f "$DB" "$DB-wal" "$DB-shm" "$JAR"
 ./build.sh server >/dev/null
 
+fail() { echo "FAIL: $1"; exit 1; }
+
 printf '%s' "$PW" | ./solsrv -d "$DB" --adduser fran
-./solsrv -d "$DB" --seed
+SEED_OUT=$(./solsrv -d "$DB" --seed)
+BID=$(echo "$SEED_OUT" | sed -n 's/^card board \([A-Za-z0-9]*\)$/\1/p')
+[ ${#BID} = 26 ] || fail "seed did not report a card-board nid, got '$BID'"
 
 ./solsrv -p 127.0.0.1:$PORT -d "$DB" &
 SRV=$!
 trap 'kill $SRV 2>/dev/null || true; rm -f "$JAR" dup_err.txt' EXIT
 sleep 1
-
-fail() { echo "FAIL: $1"; exit 1; }
 
 [ "$(curl -fsS $BASE/health)" = "ok" ] || fail "health"
 echo "PASS health"
@@ -55,6 +57,21 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" -d "user=fran&pass=$PW" 
 curl -fsS -b "$JAR" $BASE/boards | grep -q 'Welcome to Solarium' || fail "boards shows seeded board"
 curl -fsS -b "$JAR" $BASE/boards | grep -q 'Reading list' || fail "boards shows second board"
 echo "PASS login + seeded boards"
+
+# --- web: board detail page ---
+curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
+    || fail "detail page shows the board title"
+curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'first card text' \
+    || fail "detail page shows a seeded card"
+echo "PASS board detail"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" $BASE/boards/01BOGUSNIDAAAAAAAAAAAAAAAA)
+[ "$code" = "404" ] || fail "unknown board should 404, got $code"
+echo "PASS detail 404"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' $BASE/boards/$BID)
+[ "$code" = "302" ] || fail "unauth detail should 302, got $code"
+echo "PASS detail unauth redirect"
 
 ./solsrv -d "$DB" --seed 2>/dev/null && fail "re-seed should refuse" || true
 echo "PASS seed refuses twice"

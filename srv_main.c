@@ -229,14 +229,23 @@ static int h_boards_get(struct mg_connection *c, void *ud) {
     }
 
     if (sqlite3_prepare_v2(r,
-            "SELECT nid,title,updated_at FROM boards WHERE deleted=0"
-            " ORDER BY updated_at DESC, nid LIMIT 256", -1, &st, NULL) == SQLITE_OK) {
+            "SELECT b.nid, b.title, b.updated_at,"
+            " COALESCE(w.name,''), COALESCE(u.name,'')"
+            " FROM boards b"
+            " LEFT JOIN worlds w ON w.world_id=b.world_id AND b.world_id<>''"
+            " LEFT JOIN users  u ON u.id=b.updated_by AND b.updated_by<>0"
+            " WHERE b.deleted=0"
+            " ORDER BY b.updated_at DESC, b.nid LIMIT 256", -1, &st, NULL) == SQLITE_OK) {
         while (n < 256 && sqlite3_step(st) == SQLITE_ROW) {
             copy_capped(rows[n].nid, sizeof rows[n].nid,
                         (const char *)sqlite3_column_text(st, 0));
             copy_capped(rows[n].title, sizeof rows[n].title,
                         (const char *)sqlite3_column_text(st, 1));
             rows[n].updated_at = (long)sqlite3_column_int64(st, 2);
+            copy_capped(rows[n].world, sizeof rows[n].world,
+                        (const char *)sqlite3_column_text(st, 3));
+            copy_capped(rows[n].by, sizeof rows[n].by,
+                        (const char *)sqlite3_column_text(st, 4));
             n++;
         }
         sqlite3_finalize(st);
@@ -248,6 +257,103 @@ static int h_boards_get(struct mg_connection *c, void *ud) {
     send_page(c, 200, "OK", &b, NULL);
     sb_free(&b);
     free(rows);
+    return 200;
+}
+
+static int h_board_get(struct mg_connection *c, void *ud) {
+    SrvApp *app = (SrvApp *)ud;
+    const struct mg_request_info *ri = mg_get_request_info(c);
+    const char *nid = ri->local_uri + 8;   /* past "/boards/" */
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    WebBoardRow board;
+    WebCardRow *cards;
+    Sb b;
+    int n = 0, truncated = 0, found = 0, i;
+    long now = (long)time(NULL);
+
+    if (req_user(c, app, NULL) == 0) {
+        send_redirect(c, "/login", NULL);
+        return 302;
+    }
+
+    r = srv_db_ropen(&app->db);
+    if (!r) {
+        send_error_page(c, 500, "Internal Server Error", "Database unavailable.");
+        return 500;
+    }
+
+    memset(&board, 0, sizeof board);
+    copy_capped(board.nid, sizeof board.nid, nid);
+    if (sqlite3_prepare_v2(r,
+            "SELECT b.title, COALESCE(w.name,''), b.updated_at, COALESCE(u.name,'')"
+            " FROM boards b"
+            " LEFT JOIN worlds w ON w.world_id=b.world_id AND b.world_id<>''"
+            " LEFT JOIN users  u ON u.id=b.updated_by AND b.updated_by<>0"
+            " WHERE b.nid=?1 AND b.deleted=0", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, nid, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            found = 1;
+            copy_capped(board.title, sizeof board.title,
+                        (const char *)sqlite3_column_text(st, 0));
+            copy_capped(board.world, sizeof board.world,
+                        (const char *)sqlite3_column_text(st, 1));
+            board.updated_at = (long)sqlite3_column_int64(st, 2);
+            copy_capped(board.by, sizeof board.by,
+                        (const char *)sqlite3_column_text(st, 3));
+        }
+        sqlite3_finalize(st);
+    }
+    if (!found) {
+        srv_db_rclose(r);
+        send_error_page(c, 404, "Not Found", "No such board.");
+        return 404;
+    }
+
+    cards = (WebCardRow *)calloc(2000, sizeof *cards);
+    if (!cards) {
+        srv_db_rclose(r);
+        send_error_page(c, 500, "Internal Server Error", "Out of memory.");
+        return 500;
+    }
+    st = NULL;
+    if (sqlite3_prepare_v2(r,
+            "SELECT c.nid, c.page, c.kind, c.text, c.updated_at, COALESCE(u.name,'')"
+            " FROM cards c"
+            " LEFT JOIN users u ON u.id=c.updated_by AND c.updated_by<>0"
+            " WHERE c.board_nid=?1 AND c.deleted=0"
+            " ORDER BY c.page, c.y DESC, c.x ASC LIMIT 2000", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, nid, -1, SQLITE_STATIC);
+        while (n < 2000 && sqlite3_step(st) == SQLITE_ROW) {
+            const char *txt = (const char *)sqlite3_column_text(st, 3);
+            size_t tlen = txt ? strlen(txt) : 0;
+            copy_capped(cards[n].nid, sizeof cards[n].nid,
+                        (const char *)sqlite3_column_text(st, 0));
+            copy_capped(cards[n].page, sizeof cards[n].page,
+                        (const char *)sqlite3_column_text(st, 1));
+            copy_capped(cards[n].kind, sizeof cards[n].kind,
+                        (const char *)sqlite3_column_text(st, 2));
+            cards[n].text = (char *)malloc(tlen + 1);
+            if (cards[n].text) {
+                memcpy(cards[n].text, txt ? txt : "", tlen);
+                cards[n].text[tlen] = 0;
+            }
+            cards[n].updated_at = (long)sqlite3_column_int64(st, 4);
+            copy_capped(cards[n].by, sizeof cards[n].by,
+                        (const char *)sqlite3_column_text(st, 5));
+            n++;
+        }
+        if (n == 2000 && sqlite3_step(st) == SQLITE_ROW) truncated = 1;
+        sqlite3_finalize(st);
+    }
+    srv_db_rclose(r);
+
+    sb_init(&b);
+    web_page_board(&b, &board, cards, n, truncated, now);
+    send_page(c, 200, "OK", &b, NULL);
+    sb_free(&b);
+    for (i = 0; i < n; i++) free(cards[i].text);
+    free(cards);
     return 200;
 }
 
@@ -283,6 +389,10 @@ static int route_all(struct mg_connection *c, void *ud) {
             && strcmp(ri->local_uri, ROUTES[i].path) == 0) {
             return ROUTES[i].fn(c, app);
         }
+    }
+    if (strcmp(ri->request_method, "GET") == 0
+        && strncmp(ri->local_uri, "/boards/", 8) == 0) {
+        return h_board_get(c, app);
     }
     send_error_page(c, 404, "Not Found", "No such page.");
     return 404;
@@ -361,6 +471,7 @@ int main(int argc, char **argv) {
     if (seed) {
         static const char *TITLES[2] = { "Welcome to Solarium", "Reading list" };
         char nidbuf[NID_LEN + 1];
+        char board0[NID_LEN + 1];
         char payload[128];
         SrvEventIn ev;
         sqlite3 *r;
@@ -385,6 +496,7 @@ int main(int argc, char **argv) {
         }
         for (k = 0; k < 2; k++) {
             nid_generate(nidbuf);
+            if (k == 0) strcpy(board0, nidbuf);
             memset(&ev, 0, sizeof ev);
             ev.actor_id = 0;                 /* system */
             ev.origin_device = "seed";
@@ -402,7 +514,36 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
-        printf("seeded 2 boards\n");
+        {
+            static const char *CARDTEXT[2] = { "first card text", "second card text" };
+            static const char *CARDY[2]    = { "0.5", "0.2" };
+            char cnid[NID_LEN + 1];
+            char cpayload[256];
+            int j;
+            for (j = 0; j < 2; j++) {
+                nid_generate(cnid);
+                memset(&ev, 0, sizeof ev);
+                ev.actor_id = 0;
+                ev.origin_device = "seed";
+                ev.world_id = "";
+                ev.client_op = "";
+                ev.entity_kind = "card";
+                ev.entity_nid = cnid;
+                ev.op = "create";
+                sprintf(cpayload,
+                    "{\"board\":\"%s\",\"page\":\"/\",\"kind\":\"note\","
+                    "\"text\":\"%s\",\"x\":0.1,\"y\":%s,\"w\":0.3,\"h\":0.2}",
+                    board0, CARDTEXT[j], CARDY[j]);
+                ev.payload = cpayload;
+                if (srv_events_append(&app.db, &ev, &id) != 0) {
+                    fprintf(stderr, "solsrv: seed card append failed\n");
+                    srv_db_close(&app.db);
+                    return 1;
+                }
+            }
+        }
+        printf("seeded 2 boards, 2 cards\n");
+        printf("card board %s\n", board0);
         srv_db_close(&app.db);
         return 0;
     }
