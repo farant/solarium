@@ -56,3 +56,63 @@ int oauth_redirect_allowed(const char *allowlist, const char *uri) {
     }
     return 0;
 }
+
+/* ---- local response helpers (mirror srv_sync.c's send_json) ------------- */
+
+static void send_json(struct mg_connection *c, int status, const char *reason,
+                      JsonW *w) {
+    const char *s = jw_cstr(w);
+    mg_printf(c, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                 "Cache-Control: no-store\r\nConnection: close\r\n"
+                 "Content-Length: %lu\r\n\r\n",
+              status, reason, (unsigned long)strlen(s));
+    mg_write(c, s, strlen(s));
+}
+
+/* ---- discovery ---------------------------------------------------------- */
+
+int h_oauth_meta(struct mg_connection *c, void *app) {
+    SrvOAuthCfg *cfg = srv_app_oauth_cfg(app);
+    JsonW w;
+    char url[1024];
+    int i;
+
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "issuer"); jw_str(&w, cfg->issuer);
+    sprintf(url, "%s/oauth/authorize", cfg->issuer);
+    jw_key(&w, "authorization_endpoint"); jw_str(&w, url);
+    sprintf(url, "%s/oauth/token", cfg->issuer);
+    jw_key(&w, "token_endpoint"); jw_str(&w, url);
+    sprintf(url, "%s/oauth/register", cfg->issuer);
+    jw_key(&w, "registration_endpoint"); jw_str(&w, url);
+    jw_key(&w, "scopes_supported"); jw_arr_open(&w);
+    for (i = 0; i < cfg->nscopes; i++) jw_str(&w, cfg->scopes[i].scope);
+    jw_arr_close(&w);
+    jw_key(&w, "response_types_supported"); jw_arr_open(&w);
+    jw_str(&w, "code"); jw_arr_close(&w);
+    jw_key(&w, "grant_types_supported"); jw_arr_open(&w);
+    jw_str(&w, "authorization_code"); jw_str(&w, "refresh_token"); jw_arr_close(&w);
+    jw_key(&w, "code_challenge_methods_supported"); jw_arr_open(&w);
+    jw_str(&w, "S256"); jw_arr_close(&w);
+    jw_key(&w, "token_endpoint_auth_methods_supported"); jw_arr_open(&w);
+    jw_str(&w, "none"); jw_arr_close(&w);
+    jw_obj_close(&w);
+    send_json(c, 200, "OK", &w);
+    jw_free(&w);
+    return 200;
+}
+
+int h_oauth_resource(struct mg_connection *c, void *app) {
+    SrvOAuthCfg *cfg = srv_app_oauth_cfg(app);
+    JsonW w;
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "resource"); jw_str(&w, cfg->resource);
+    jw_key(&w, "authorization_servers"); jw_arr_open(&w);
+    jw_str(&w, cfg->issuer); jw_arr_close(&w);
+    jw_obj_close(&w);
+    send_json(c, 200, "OK", &w);
+    jw_free(&w);
+    return 200;
+}

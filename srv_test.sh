@@ -58,6 +58,19 @@ curl -fsS -b "$JAR" $BASE/boards | grep -q 'Welcome to Solarium' || fail "boards
 curl -fsS -b "$JAR" $BASE/boards | grep -q 'Reading list' || fail "boards shows second board"
 echo "PASS login + seeded boards"
 
+# --- oauth: discovery ---
+meta=$(curl -fsS $BASE/.well-known/oauth-authorization-server)
+echo "$meta" | grep -q '"issuer"' || fail "AS metadata has issuer"
+echo "$meta" | grep -q '"authorization_endpoint"' || fail "AS metadata authorization_endpoint"
+echo "$meta" | grep -q '"token_endpoint"' || fail "AS metadata token_endpoint"
+echo "$meta" | grep -q '"registration_endpoint"' || fail "AS metadata registration_endpoint"
+echo "$meta" | grep -q 'S256' || fail "AS metadata advertises S256"
+echo "$meta" | grep -q 'boards:read' || fail "AS metadata advertises scopes"
+res=$(curl -fsS $BASE/.well-known/oauth-protected-resource)
+echo "$res" | grep -q '"resource"' || fail "PR metadata has resource"
+echo "$res" | grep -q '/mcp' || fail "PR metadata resource points at /mcp"
+echo "PASS oauth discovery"
+
 # --- web: board detail page ---
 curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
     || fail "detail page shows the board title"

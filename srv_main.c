@@ -18,11 +18,15 @@
 #include "srv_web.h"
 #include "srv_sync.h"
 #include "srv_net.h"
+#include "srv_oauth.h"
 #include "nid.h"
 
 struct SrvApp {
     SrvDb db;
     int   secure_cookies;   /* -s: append "; Secure" (production, behind Caddy) */
+    char  base_url[512];    /* issuer / public origin (spec §7) */
+    char  mcp_url[560];     /* base_url + "/mcp" */
+    SrvOAuthCfg oauth;
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -65,6 +69,14 @@ SrvDb *srv_app_db(void *app) { return &((SrvApp *)app)->db; }
 void srv_app_throttle_key(struct mg_connection *c, char *out, size_t cap) {
     throttle_key(c, out, cap);
 }
+
+/* The ONLY Solarium-specific OAuth code: the scope registry. */
+static const OAuthScope SOLARIUM_SCOPES[] = {
+    { "boards:read",  "Read your boards and cards" },
+    { "boards:write", "Create and edit your boards and cards" }
+};
+
+SrvOAuthCfg *srv_app_oauth_cfg(void *app) { return &((SrvApp *)app)->oauth; }
 
 /* ---- response helpers --------------------------------------------------- */
 
@@ -375,7 +387,9 @@ static const Route ROUTES[] = {
     { "POST", "/auth/device", h_auth_device  },
     { "POST", "/worlds",      h_worlds       },
     { "POST", "/sync/push",   h_sync_push    },
-    { "GET",  "/sync/pull",   h_sync_pull    }
+    { "GET",  "/sync/pull",   h_sync_pull    },
+    { "GET",  "/.well-known/oauth-authorization-server", h_oauth_meta     },
+    { "GET",  "/.well-known/oauth-protected-resource",   h_oauth_resource }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {
@@ -405,6 +419,7 @@ int main(int argc, char **argv) {
     const char *port = "127.0.0.1:8080";
     const char *dbpath = "solsrv.db";
     const char *adduser = NULL;
+    const char *baseurl = NULL;
     int seed = 0;
     struct mg_callbacks cbs;
     struct mg_context *ctx;
@@ -419,9 +434,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-s") == 0) app.secure_cookies = 1;
         else if (strcmp(argv[i], "--adduser") == 0 && i + 1 < argc) adduser = argv[++i];
         else if (strcmp(argv[i], "--seed") == 0) seed = 1;
+        else if (strcmp(argv[i], "--base-url") == 0 && i + 1 < argc) baseurl = argv[++i];
         else {
             fprintf(stderr, "usage: solsrv [-p host:port] [-d dbfile] [-s]"
-                            " [--adduser name] [--seed]\n"
+                            " [--adduser name] [--seed] [--base-url url]\n"
                             "  -p wins over the PORT env var wins over the "
                             "127.0.0.1:8080 default.\n"
                             "  PORT may be a bare port (bound on loopback) or a "
@@ -558,6 +574,16 @@ int main(int argc, char **argv) {
                 "Choose another: -p host:port, or set the PORT env var.\n", port);
         return 1;
     }
+
+    if (!baseurl) baseurl = getenv("SOLARIUM_BASE_URL");
+    if (baseurl)                    copy_capped(app.base_url, sizeof app.base_url, baseurl);
+    else if (strchr(port, ':'))     sprintf(app.base_url, "http://%s", port);          /* host:port */
+    else                            sprintf(app.base_url, "http://127.0.0.1:%s", port); /* bare port */
+    sprintf(app.mcp_url, "%s/mcp", app.base_url);
+    app.oauth.issuer   = app.base_url;
+    app.oauth.resource = app.mcp_url;
+    app.oauth.scopes   = SOLARIUM_SCOPES;
+    app.oauth.nscopes  = (int)(sizeof SOLARIUM_SCOPES / sizeof SOLARIUM_SCOPES[0]);
 
     if (srv_db_open(&app.db, dbpath) != 0) return 1;
     srv_auth_sweep(&app.db);   /* drop expired sessions + stale throttle rows */
