@@ -158,6 +158,69 @@ void web_page_boards(Sb *out, const WebBoardRow *rows, int n, long now) {
     page_close(out);
 }
 
+/* Kind -> short badge label. Unknown kinds fall through to the raw string
+   (the caller escapes whatever this returns). */
+static const char *card_badge(const char *kind) {
+    if (strcmp(kind, "note") == 0)       return "note";
+    if (strcmp(kind, "file") == 0)       return "file";
+    if (strcmp(kind, "alias") == 0)      return "alias";
+    if (strcmp(kind, "picture") == 0)    return "pic";
+    if (strcmp(kind, "map") == 0)        return "map";
+    if (strcmp(kind, "folderbook") == 0) return "book";
+    return kind;
+}
+
+void web_page_board(Sb *out, const WebBoardRow *board,
+                    const WebCardRow *cards, int n, int truncated, long now) {
+    char rt[32];
+    int i;
+    int open = 0;              /* is a <ul> currently open? */
+    const char *prev = NULL;   /* page of the previous card */
+
+    page_open(out, board->title[0] ? board->title : "(untitled)");
+    sb_puts(out, "<p><a href=\"/boards\">← Boards</a></p>");
+    sb_puts(out, "<h1>");
+    sb_put_html(out, board->title[0] ? board->title : "(untitled)");
+    sb_puts(out, "</h1><p class=\"muted\">");
+    if (board->world[0]) { sb_put_html(out, board->world); sb_puts(out, " · "); }
+    web_reltime(now, board->updated_at, rt);
+    sb_puts(out, "updated ");
+    sb_put_html(out, rt);
+    sb_puts(out, " by ");
+    sb_put_html(out, board->by[0] ? board->by : "system");
+    sb_puts(out, "</p>");
+
+    if (n == 0) {
+        sb_puts(out, "<p class=\"muted\">No cards on this board yet.</p>");
+        page_close(out);
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        const char *pg = cards[i].page[0] ? cards[i].page : "/";
+        if (prev == NULL || strcmp(pg, prev) != 0) {
+            if (open) sb_puts(out, "</ul>");
+            sb_puts(out, "<h2>Page ");
+            sb_put_html(out, pg);
+            sb_puts(out, "</h2><ul>");
+            open = 1;
+            prev = pg;
+        }
+        sb_puts(out, "<li><span class=\"muted\">[");
+        sb_put_html(out, card_badge(cards[i].kind));
+        sb_puts(out, "]</span> ");
+        if (strcmp(cards[i].kind, "alias") == 0) sb_puts(out, "→ ");
+        sb_put_html(out, cards[i].text ? cards[i].text : "");
+        if (strcmp(cards[i].kind, "picture") == 0)
+            sb_puts(out, " <span class=\"muted\">(image not synced)</span>");
+        sb_puts(out, "</li>");
+    }
+    if (open) sb_puts(out, "</ul>");
+    if (truncated)
+        sb_puts(out, "<p class=\"muted\">(showing first 2000 cards)</p>");
+    page_close(out);
+}
+
 void web_page_error(Sb *out, int status, const char *msg) {
     page_open(out, "Error");
     sb_puts(out, "<h1>");

@@ -101,6 +101,56 @@ int main(void) {
         expect(strcmp(rt, "on 1970-01-01") == 0, "reltime absolute date");
     }
 
+    /* board detail: header, page grouping, badges, alias/picture, escaping */
+    {
+        WebBoardRow board;
+        WebCardRow cards[4];
+        Sb d;
+        memset(&board, 0, sizeof board);
+        strcpy(board.title, "Welcome to Solarium");
+        strcpy(board.world, "Home");
+        strcpy(board.by, "fran");
+        board.updated_at = 100;
+
+        memset(cards, 0, sizeof cards);
+        strcpy(cards[0].page, "/");    strcpy(cards[0].kind, "note");
+        cards[0].text = "hello world";
+        strcpy(cards[1].page, "/");    strcpy(cards[1].kind, "alias");
+        cards[1].text = "Reading list";
+        strcpy(cards[2].page, "/ideas"); strcpy(cards[2].kind, "picture");
+        cards[2].text = "cabin.png";
+        strcpy(cards[3].page, "/ideas"); strcpy(cards[3].kind, "note");
+        cards[3].text = "<script>bad</script>";
+
+        sb_init(&d);
+        web_page_board(&d, &board, cards, 4, 0, 300L);
+        expect(strstr(d.buf, "href=\"/boards\"") != NULL, "detail back-link");
+        expect(strstr(d.buf, "Welcome to Solarium") != NULL, "detail board title");
+        expect(strstr(d.buf, "by fran") != NULL, "detail board attribution");
+        expect(strstr(d.buf, "<h2>Page /</h2>") != NULL, "page heading /");
+        expect(strstr(d.buf, "<h2>Page /ideas</h2>") != NULL, "page heading /ideas");
+        expect(strstr(d.buf, "[note]") != NULL, "note badge");
+        expect(strstr(d.buf, "[alias]") != NULL, "alias badge");
+        expect(strstr(d.buf, "[pic]") != NULL, "picture badge");
+        expect(strstr(d.buf, "→ Reading list") != NULL, "alias arrow");
+        expect(strstr(d.buf, "(image not synced)") != NULL, "picture placeholder");
+        expect(strstr(d.buf, "<script>bad") == NULL, "card text not raw");
+        expect(strstr(d.buf, "&lt;script&gt;bad") != NULL, "card text escaped");
+        sb_free(&d);
+
+        /* empty board */
+        sb_init(&d);
+        web_page_board(&d, &board, cards, 0, 0, 300L);
+        expect(strstr(d.buf, "No cards on this board yet") != NULL, "empty board");
+        sb_free(&d);
+
+        /* truncation notice */
+        sb_init(&d);
+        web_page_board(&d, &board, cards, 4, 1, 300L);
+        expect(strstr(d.buf, "showing first 2000 cards") != NULL, "cap notice");
+        sb_free(&d);
+    }
+
     if (g_fail) { printf("srv_web_test: FAIL\n"); return 1; }
     printf("srv_web_test: all ok\n");
     return 0;

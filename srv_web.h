@@ -32,6 +32,21 @@ typedef struct WebBoardRow {
     long updated_at;
 } WebBoardRow;
 
+typedef struct WebCardRow {
+    char  nid[NID_LEN + 1];
+    char  page[64];
+    char  kind[32];
+    char *text;        /* OWNED by the caller; renderer reads only, NULL ok */
+    char  by[64];      /* "" -> "system" */
+    long  updated_at;
+} WebCardRow;
+
+/* Board detail: header (reuses a WebBoardRow) then cards grouped by page.
+   cards MUST be pre-sorted by page. truncated != 0 appends a cap notice.
+   now is Unix seconds for relative time. */
+void web_page_board(Sb *out, const WebBoardRow *board,
+                    const WebCardRow *cards, int n, int truncated, long now);
+
 void web_page_login (Sb *out, const char *err_msg);   /* err_msg NULL = none */
 void web_page_boards(Sb *out, const WebBoardRow *rows, int n, long now);
 void web_page_error (Sb *out, int status, const char *msg);
