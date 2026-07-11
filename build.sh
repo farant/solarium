@@ -144,6 +144,18 @@ if [ "$MODE" = "srvwebtest" ]; then
     exit 0
 fi
 
+# Build + run the PKCE S256 verifier test under the sanitizers. Pure: no DB,
+# no CivetWeb. Uses the RFC 7636 Appendix B vector.
+if [ "$MODE" = "pkcetest" ]; then
+    clang -std=c11 -g -O1 -fno-omit-frame-pointer \
+        -fsanitize=address,undefined \
+        -Wall -Wextra \
+        pkce.c sha256.c b64.c pkce_test.c \
+        -o pkce_test
+    echo "built ./pkce_test (ASan + UBSan) — run it; sanitizers report on stderr"
+    exit 0
+fi
+
 # Verify our code stays C89 / Dependable-C compatible. We don't BUILD in c89
 # mode (the normal build is c11) — we just check that the code COULD. GLFW/GL
 # headers go through -isystem so their own non-C89-isms don't trip -pedantic.
