@@ -47,7 +47,7 @@ typedef struct WebCardRow {
 void web_page_board(Sb *out, const WebBoardRow *board,
                     const WebCardRow *cards, int n, int truncated, long now);
 
-void web_page_login (Sb *out, const char *err_msg);   /* err_msg NULL = none */
+void web_page_login (Sb *out, const char *err_msg, const char *next);   /* err_msg NULL = none; next NULL = no redirect */
 void web_page_boards(Sb *out, const WebBoardRow *rows, int n, long now);
 void web_page_error (Sb *out, int status, const char *msg);
 

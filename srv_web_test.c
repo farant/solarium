@@ -37,14 +37,16 @@ int main(void) {
 
     /* login page */
     sb_init(&s);
-    web_page_login(&s, NULL);
+    web_page_login(&s, NULL, "/oauth/authorize?x=1");
     expect(strstr(s.buf, "<form method=\"post\" action=\"/login\">") != NULL,
            "login form present");
     expect(strstr(s.buf, "class=\"err\"") == NULL, "no error block by default");
+    expect(strstr(s.buf, "name=\"next\"") != NULL, "login form carries next field");
+    expect(strstr(s.buf, "/oauth/authorize?x=1") != NULL, "next value present");
     sb_free(&s);
 
     sb_init(&s);
-    web_page_login(&s, "Bad username or password.");
+    web_page_login(&s, "Bad username or password.", NULL);
     expect(strstr(s.buf, "Bad username or password.") != NULL, "error text shown");
     sb_free(&s);
 

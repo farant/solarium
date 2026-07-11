@@ -107,7 +107,7 @@ static void page_close(Sb *o) {
     sb_puts(o, "</body></html>");
 }
 
-void web_page_login(Sb *out, const char *err_msg) {
+void web_page_login(Sb *out, const char *err_msg, const char *next) {
     page_open(out, "Sign in");
     sb_puts(out, "<h1>Solarium</h1>");
     if (err_msg) {
@@ -115,8 +115,13 @@ void web_page_login(Sb *out, const char *err_msg) {
         sb_put_html(out, err_msg);
         sb_puts(out, "</p>");
     }
+    sb_puts(out, "<form method=\"post\" action=\"/login\">");
+    if (next && next[0]) {
+        sb_puts(out, "<input type=\"hidden\" name=\"next\" value=\"");
+        sb_put_html(out, next);
+        sb_puts(out, "\">");
+    }
     sb_puts(out,
-        "<form method=\"post\" action=\"/login\">"
         "<p><input name=\"user\" placeholder=\"user\" autofocus></p>"
         "<p><input name=\"pass\" type=\"password\" placeholder=\"password\"></p>"
         "<p><button>Sign in</button></p>"

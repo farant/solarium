@@ -142,6 +142,221 @@ int h_oauth_resource(struct mg_connection *c, void *app) {
     return 200;
 }
 
+/* ---- HTML/redirect senders (first used in h_oauth_authorize_get) --------- */
+
+static void send_html(struct mg_connection *c, int status, const char *reason,
+                      const Sb *b) {
+    mg_printf(c, "HTTP/1.1 %d %s\r\nContent-Type: text/html; charset=utf-8\r\n"
+                 "Cache-Control: no-store\r\nConnection: close\r\n"
+                 "Content-Length: %lu\r\n\r\n",
+              status, reason, (unsigned long)b->len);
+    mg_write(c, b->buf, b->len);
+}
+
+/* An OAuth error PAGE (used only when we cannot safely redirect, e.g. an
+   unvalidated redirect_uri). Reuses the generic web_page_error chrome. */
+static void send_err_page(struct mg_connection *c, int status,
+                          const char *reason, const char *msg) {
+    Sb b;
+    sb_init(&b);
+    web_page_error(&b, status, msg);
+    send_html(c, status, reason, &b);
+    sb_free(&b);
+}
+
+static void send_redirect(struct mg_connection *c, const char *loc,
+                          const char *set_cookie) {
+    mg_printf(c, "HTTP/1.1 302 Found\r\nLocation: %s\r\n%s"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+              loc, set_cookie ? set_cookie : "");
+}
+
+/* copy a query var into out (cap); out[0]=0 if absent. */
+static void qvar(const struct mg_request_info *ri, const char *name,
+                 char *out, size_t cap) {
+    const char *q = ri->query_string ? ri->query_string : "";
+    if (mg_get_var(q, strlen(q), name, out, cap) < 0) out[0] = 0;
+}
+
+/* Look up a client's redirect-uri allowlist + display name. 1 if found. */
+static int client_lookup(SrvDb *db, const char *client_id,
+                         char *uris, size_t uris_cap, char *name, size_t name_cap) {
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    int found = 0;
+    uris[0] = 0; name[0] = 0;
+    r = srv_db_ropen(db);
+    if (!r) return 0;
+    if (sqlite3_prepare_v2(r,
+            "SELECT redirect_uris,name FROM oauth_clients WHERE client_id=?",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, client_id, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const char *u  = (const char *)sqlite3_column_text(st, 0);
+            const char *nm = (const char *)sqlite3_column_text(st, 1);
+            if (u)  { strncpy(uris, u,  uris_cap - 1);  uris[uris_cap - 1] = 0; }
+            if (nm) { strncpy(name, nm, name_cap - 1);  name[name_cap - 1] = 0; }
+            found = 1;
+        }
+        sqlite3_finalize(st);
+    }
+    srv_db_rclose(r);
+    return found;
+}
+
+/* The logged-in uid for this request's sid cookie (0 if none). If tok_out is
+   non-NULL it receives the raw cookie token. */
+static long oauth_session(struct mg_connection *c, SrvDb *db,
+                          char tok_out[SRV_TOKEN_CHARS + 1]) {
+    const char *hdr = mg_get_header(c, "Cookie");
+    char tok[SRV_TOKEN_CHARS + 1];
+    if (tok_out) tok_out[0] = 0;
+    if (!hdr) return 0;
+    if (mg_get_cookie(hdr, "sid", tok, sizeof tok) < 0) return 0;
+    if (tok_out) strcpy(tok_out, tok);
+    return srv_auth_session_user(db, tok);
+}
+
+/* Read-or-mint this session's CSRF token (stored in sessions.csrf). */
+static void session_csrf(SrvDb *db, const char *sid, char out[SRV_TOKEN_CHARS + 1]) {
+    unsigned char th[32], dummy[32];
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    out[0] = 0;
+    if (srv_token_hash(sid, th) != 0) return;
+    r = srv_db_ropen(db);
+    if (r) {
+        if (sqlite3_prepare_v2(r, "SELECT csrf FROM sessions WHERE token_hash=?",
+                               -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const char *cv = (const char *)sqlite3_column_text(st, 0);
+                if (cv) { strncpy(out, cv, SRV_TOKEN_CHARS); out[SRV_TOKEN_CHARS] = 0; }
+            }
+            sqlite3_finalize(st);
+        }
+        srv_db_rclose(r);
+    }
+    if (out[0]) return;                       /* already had one */
+    srv_token_mint(out, dummy);               /* mint + persist */
+    st = NULL;
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w, "UPDATE sessions SET csrf=? WHERE token_hash=?",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, out, -1, SQLITE_STATIC);
+        sqlite3_bind_blob(st, 2, th, 32, SQLITE_STATIC);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    srv_db_wunlock(db);
+}
+
+/* A hidden <input> with an HTML-escaped value. */
+static void hidden(Sb *b, const char *name, const char *val) {
+    sb_puts(b, "<input type=\"hidden\" name=\"");
+    sb_puts(b, name);
+    sb_puts(b, "\" value=\"");
+    sb_put_html(b, val ? val : "");
+    sb_puts(b, "\">");
+}
+
+int h_oauth_authorize_get(struct mg_connection *c, void *app) {
+    SrvDb *db = srv_app_db(app);
+    SrvOAuthCfg *cfg = srv_app_oauth_cfg(app);
+    const struct mg_request_info *ri = mg_get_request_info(c);
+    char client_id[64], redirect_uri[512], scope[256], state[256];
+    char challenge[128], method[16], resource[560];
+    char uris[2048], cname[256], sid[SRV_TOKEN_CHARS + 1], csrf[SRV_TOKEN_CHARS + 1];
+    long uid;
+    Sb page;
+    int i;
+
+    qvar(ri, "client_id", client_id, sizeof client_id);
+    qvar(ri, "redirect_uri", redirect_uri, sizeof redirect_uri);
+    qvar(ri, "scope", scope, sizeof scope);
+    qvar(ri, "state", state, sizeof state);
+    qvar(ri, "code_challenge", challenge, sizeof challenge);
+    qvar(ri, "code_challenge_method", method, sizeof method);
+    qvar(ri, "resource", resource, sizeof resource);
+
+    /* Client + redirect_uri first: a bad one means NO redirect, just a page. */
+    if (!client_id[0] || !client_lookup(db, client_id, uris, sizeof uris, cname, sizeof cname)) {
+        send_err_page(c, 400, "Bad Request", "Unknown client.");
+        return 400;
+    }
+    if (!oauth_redirect_allowed(uris, redirect_uri)) {
+        send_err_page(c, 400, "Bad Request", "Invalid redirect_uri.");
+        return 400;
+    }
+
+    /* From here, other errors redirect back to the (validated) redirect_uri. */
+    {
+        char enc_state[512], loc[1200];
+        const char *err = 0;
+        if (strcmp(method, "S256") != 0 || !challenge[0]) err = "invalid_request";
+        else if (!oauth_scope_subset(cfg, scope)) err = "invalid_scope";
+        else if (resource[0] && strcmp(resource, cfg->resource) != 0) err = "invalid_target";
+        if (err) {
+            mg_url_encode(state, enc_state, sizeof enc_state);
+            sprintf(loc, "%s?error=%s&state=%s", redirect_uri, err, enc_state);
+            send_redirect(c, loc, NULL);
+            return 302;
+        }
+    }
+
+    /* Require a web session; else bounce through /login?next=<this URL>.
+       Guard the length: ri->query_string is attacker-controlled and unbounded,
+       so refuse to build an oversized self (degrade to a plain /login). */
+    uid = oauth_session(c, db, sid);
+    if (uid <= 0) {
+        char self[2048], enc[6200], loc[6300];
+        const char *q = ri->query_string ? ri->query_string : "";
+        if (strlen(ri->local_uri) + strlen(q) + 2 > sizeof self) {
+            send_redirect(c, "/login", NULL);
+            return 302;
+        }
+        sprintf(self, "%s?%s", ri->local_uri, q);
+        mg_url_encode(self, enc, sizeof enc);   /* worst case ~3x; enc holds 3x self */
+        sprintf(loc, "/login?next=%s", enc);
+        send_redirect(c, loc, NULL);
+        return 302;
+    }
+
+    session_csrf(db, sid, csrf);
+
+    /* Consent page. */
+    sb_init(&page);
+    sb_puts(&page, "<!doctype html><meta charset=utf-8><title>Authorize</title>"
+                   "<style>body{font-family:system-ui;max-width:34rem;margin:3rem auto;padding:0 1rem}"
+                   "button{font-size:1rem;padding:.5rem 1rem;margin-right:.5rem}</style>"
+                   "<h1>Authorize access</h1><p><strong>");
+    sb_put_html(&page, cname[0] ? cname : client_id);
+    sb_puts(&page, "</strong> is requesting access to your account:</p><ul>");
+    for (i = 0; i < cfg->nscopes; i++) {
+        /* show only the requested scopes' descriptions */
+        const char *sc = cfg->scopes[i].scope;
+        if (oauth_redirect_allowed(scope, sc)   /* reuse: exact token-in-list test */) {
+            sb_puts(&page, "<li>");
+            sb_put_html(&page, cfg->scopes[i].description);
+            sb_puts(&page, "</li>");
+        }
+    }
+    sb_puts(&page, "</ul><form method=\"post\" action=\"/oauth/authorize\">");
+    hidden(&page, "client_id", client_id);
+    hidden(&page, "redirect_uri", redirect_uri);
+    hidden(&page, "scope", scope);
+    hidden(&page, "state", state);
+    hidden(&page, "code_challenge", challenge);
+    hidden(&page, "resource", resource);
+    hidden(&page, "csrf", csrf);
+    sb_puts(&page, "<button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>"
+                   "<button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>"
+                   "</form>");
+    send_html(c, 200, "OK", &page);
+    sb_free(&page);
+    return 200;
+}
+
 /* ---- registration (RFC 7591) -------------------------------------------- */
 
 int h_oauth_register(struct mg_connection *c, void *app) {

@@ -79,6 +79,18 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"client_name":"no uri
 [ "$code" = "400" ] || fail "register without redirect_uris should 400, got $code"
 echo "PASS oauth register"
 
+# --- oauth: authorize (consent) ---
+AUTHQ="response_type=code&client_id=$CID&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&scope=boards%3Aread%20boards%3Awrite&state=xyz&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/oauth/authorize?$AUTHQ")
+[ "$code" = "302" ] || fail "unauth authorize should 302 to login, got $code"
+page=$(curl -fsS -b "$JAR" "$BASE/oauth/authorize?$AUTHQ")
+echo "$page" | grep -q 'itest client' || fail "consent page shows client name"
+echo "$page" | grep -q 'Read your boards' || fail "consent page shows scope description"
+echo "$page" | grep -q 'name="csrf"' || fail "consent page has a csrf field"
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$BASE/oauth/authorize?response_type=code&client_id=$CID&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&scope=boards%3Aread&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+[ "$code" = "400" ] || fail "bad redirect_uri should 400 (no open redirect), got $code"
+echo "PASS oauth authorize (consent)"
+
 # --- web: board detail page ---
 curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
     || fail "detail page shows the board title"

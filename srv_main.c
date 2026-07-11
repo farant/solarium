@@ -78,6 +78,12 @@ static const OAuthScope SOLARIUM_SCOPES[] = {
 
 SrvOAuthCfg *srv_app_oauth_cfg(void *app) { return &((SrvApp *)app)->oauth; }
 
+/* A safe post-login redirect target: a local absolute path only (no scheme,
+   no protocol-relative "//host"). Prevents open redirects. */
+static int is_local_path(const char *s) {
+    return s && s[0] == '/' && s[1] != '/';
+}
+
 /* ---- response helpers --------------------------------------------------- */
 
 /* extra_hdr: NULL or one or more full "Name: value\r\n" lines. */
@@ -144,13 +150,15 @@ static int h_root(struct mg_connection *c, void *ud) {
 
 static int h_login_get(struct mg_connection *c, void *ud) {
     SrvApp *app = (SrvApp *)ud;
+    const struct mg_request_info *ri = mg_get_request_info(c);
+    char next[1024];
     Sb b;
-    if (req_user(c, app, NULL) > 0) {
-        send_redirect(c, "/boards", NULL);
-        return 302;
-    }
+    if (req_user(c, app, NULL) > 0) { send_redirect(c, "/boards", NULL); return 302; }
+    if (!ri->query_string
+        || mg_get_var(ri->query_string, strlen(ri->query_string), "next", next, sizeof next) < 0)
+        next[0] = 0;
     sb_init(&b);
-    web_page_login(&b, NULL);
+    web_page_login(&b, NULL, is_local_path(next) ? next : NULL);
     send_page(c, 200, "OK", &b, NULL);
     sb_free(&b);
     return 200;
@@ -159,6 +167,7 @@ static int h_login_get(struct mg_connection *c, void *ud) {
 static int h_login_post(struct mg_connection *c, void *ud) {
     SrvApp *app = (SrvApp *)ud;
     char body[4096], probe[1], user[64], pass[256];
+    char next[1024];
     char token[SRV_TOKEN_CHARS + 1];
     char cookie[256];
     char tkey[64];
@@ -170,7 +179,7 @@ static int h_login_post(struct mg_connection *c, void *ud) {
 
     if (!srv_auth_throttle_ok(&app->db, tkey)) {
         sb_init(&b);
-        web_page_login(&b, "Too many attempts. Try again later.");
+        web_page_login(&b, "Too many attempts. Try again later.", NULL);
         send_page(c, 429, "Too Many Requests", &b, NULL);
         sb_free(&b);
         return 429;
@@ -185,6 +194,7 @@ static int h_login_post(struct mg_connection *c, void *ud) {
 
     if (mg_get_var(body, (size_t)n, "user", user, sizeof user) < 0) user[0] = 0;
     if (mg_get_var(body, (size_t)n, "pass", pass, sizeof pass) < 0) pass[0] = 0;
+    if (mg_get_var(body, (size_t)n, "next", next, sizeof next) < 0) next[0] = 0;
 
     uid = srv_auth_login(&app->db, user, pass, token);
     if (uid < 0) {
@@ -194,7 +204,7 @@ static int h_login_post(struct mg_connection *c, void *ud) {
     if (uid == 0) {
         srv_auth_throttle_fail(&app->db, tkey);
         sb_init(&b);
-        web_page_login(&b, "Bad username or password.");
+        web_page_login(&b, "Bad username or password.", is_local_path(next) ? next : NULL);
         send_page(c, 403, "Forbidden", &b, NULL);
         sb_free(&b);
         return 403;
@@ -203,7 +213,7 @@ static int h_login_post(struct mg_connection *c, void *ud) {
 
     sprintf(cookie, "Set-Cookie: sid=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000%s\r\n",
             token, app->secure_cookies ? "; Secure" : "");
-    send_redirect(c, "/boards", cookie);
+    send_redirect(c, is_local_path(next) ? next : "/boards", cookie);
     return 302;
 }
 
@@ -390,7 +400,8 @@ static const Route ROUTES[] = {
     { "GET",  "/sync/pull",   h_sync_pull    },
     { "GET",  "/.well-known/oauth-authorization-server", h_oauth_meta     },
     { "GET",  "/.well-known/oauth-protected-resource",   h_oauth_resource },
-    { "POST", "/oauth/register", h_oauth_register }
+    { "POST", "/oauth/register",   h_oauth_register      },
+    { "GET",  "/oauth/authorize",  h_oauth_authorize_get }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {
