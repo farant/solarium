@@ -402,7 +402,8 @@ static const Route ROUTES[] = {
     { "GET",  "/.well-known/oauth-protected-resource",   h_oauth_resource },
     { "POST", "/oauth/register",   h_oauth_register      },
     { "GET",  "/oauth/authorize",  h_oauth_authorize_get },
-    { "POST", "/oauth/authorize",  h_oauth_authorize_post }
+    { "POST", "/oauth/authorize",  h_oauth_authorize_post },
+    { "POST", "/oauth/token",      h_oauth_token }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {

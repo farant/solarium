@@ -1,7 +1,21 @@
 /* srv_oauth_test.c — pure OAuth helpers: scope-subset validation and
-   redirect_uri allowlist matching. Built by `build.sh srvoauthtest`. */
+   redirect_uri allowlist matching. Built by `build.sh srvoauthtest`.
+   Linker stubs for srv_main.c accessors (srv_oauth.c handlers call them
+   but this test binary only exercises the pure helpers, never a handler). */
 #include "srv_oauth.h"
+#include "srv_sync.h"
 #include <stdio.h>
+#include <string.h>
+#include <civetweb.h>
+
+/* Stubs: the handlers in srv_oauth.c reference these, but this test binary
+   never calls a handler — the linker just needs the symbols resolved. */
+SrvDb *srv_app_db(void *app) { (void)app; return NULL; }
+SrvOAuthCfg *srv_app_oauth_cfg(void *app) { (void)app; return NULL; }
+void srv_app_throttle_key(struct mg_connection *c, char *out, size_t cap) {
+    (void)c;
+    if (out && cap) { strncpy(out, "test", cap - 1); out[cap - 1] = 0; }
+}
 
 static int g_fail = 0;
 static void expect(int cond, const char *what) {

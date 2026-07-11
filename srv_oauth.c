@@ -444,6 +444,211 @@ int h_oauth_authorize_post(struct mg_connection *c, void *app) {
     return 302;
 }
 
+/* ---- token endpoint (Task 9) -------------------------------------------- */
+
+/* Emit the RFC 6749 token response (access + refresh) and store both hashed. */
+static void issue_tokens(struct mg_connection *c, SrvDb *db, const char *client_id,
+                         long uid, const char *scope, const char *resource) {
+    char access[SRV_TOKEN_CHARS + 1], refresh[SRV_TOKEN_CHARS + 1];
+    unsigned char ah[32], rh[32];
+    long now = (long)time(NULL);
+    sqlite3_stmt *st = NULL;
+    JsonW w;
+
+    srv_token_mint(access, ah);
+    srv_token_mint(refresh, rh);
+
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w,
+            "INSERT INTO oauth_tokens(token_hash,kind,client_id,uid,scope,resource,refresh_of,expires_at)"
+            " VALUES(?, 'access', ?, ?, ?, ?, '', ?)", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, ah, 32, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, client_id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)uid);
+        sqlite3_bind_text(st, 4, scope, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 5, resource, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 6, (sqlite3_int64)(now + 3600));
+        sqlite3_step(st); sqlite3_finalize(st); st = NULL;
+    }
+    if (sqlite3_prepare_v2(db->w,
+            "INSERT INTO oauth_tokens(token_hash,kind,client_id,uid,scope,resource,refresh_of,expires_at)"
+            " VALUES(?, 'refresh', ?, ?, ?, ?, '', ?)", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, rh, 32, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, client_id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)uid);
+        sqlite3_bind_text(st, 4, scope, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 5, resource, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 6, (sqlite3_int64)(now + 2592000));
+        sqlite3_step(st); sqlite3_finalize(st);
+    }
+    srv_db_wunlock(db);
+
+    jw_init(&w);
+    jw_obj_open(&w);
+    jw_key(&w, "access_token");  jw_str(&w, access);
+    jw_key(&w, "token_type");    jw_str(&w, "Bearer");
+    jw_key(&w, "expires_in");    jw_num_long(&w, 3600);
+    jw_key(&w, "refresh_token"); jw_str(&w, refresh);
+    jw_key(&w, "scope");         jw_str(&w, scope);
+    jw_obj_close(&w);
+    send_json(c, 200, "OK", &w);
+    jw_free(&w);
+}
+
+static int grant_auth_code(struct mg_connection *c, SrvDb *db, const char *body, int n) {
+    char code[128], redirect_uri[512], client_id[64], verifier[256];
+    char st_client[64], st_redirect[512], st_scope[256], st_challenge[128], st_resource[560];
+    unsigned char code_h[32];
+    long uid = 0, exp = 0;
+    int found = 0;
+    sqlite3_stmt *st = NULL;
+
+    if (mg_get_var(body, (size_t)n, "code", code, sizeof code) < 0) code[0] = 0;
+    if (mg_get_var(body, (size_t)n, "redirect_uri", redirect_uri, sizeof redirect_uri) < 0) redirect_uri[0] = 0;
+    if (mg_get_var(body, (size_t)n, "client_id", client_id, sizeof client_id) < 0) client_id[0] = 0;
+    if (mg_get_var(body, (size_t)n, "code_verifier", verifier, sizeof verifier) < 0) verifier[0] = 0;
+
+    if (srv_token_hash(code, code_h) != 0) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "bad code");
+        return 400;
+    }
+    /* SELECT then DELETE under one write lock: single-use, race-free. */
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w,
+            "SELECT client_id,uid,redirect_uri,scope,code_challenge,resource,expires_at"
+            " FROM oauth_codes WHERE code_hash=?", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, code_h, 32, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            strncpy(st_client,    (const char *)sqlite3_column_text(st, 0), sizeof st_client - 1);    st_client[sizeof st_client - 1] = 0;
+            uid = (long)sqlite3_column_int64(st, 1);
+            strncpy(st_redirect,  (const char *)sqlite3_column_text(st, 2), sizeof st_redirect - 1);  st_redirect[sizeof st_redirect - 1] = 0;
+            strncpy(st_scope,     (const char *)sqlite3_column_text(st, 3), sizeof st_scope - 1);     st_scope[sizeof st_scope - 1] = 0;
+            strncpy(st_challenge, (const char *)sqlite3_column_text(st, 4), sizeof st_challenge - 1); st_challenge[sizeof st_challenge - 1] = 0;
+            strncpy(st_resource,  (const char *)sqlite3_column_text(st, 5), sizeof st_resource - 1);  st_resource[sizeof st_resource - 1] = 0;
+            exp = (long)sqlite3_column_int64(st, 6);
+            found = 1;
+        }
+        sqlite3_finalize(st); st = NULL;
+    }
+    if (found) {   /* spend it regardless of later validation */
+        if (sqlite3_prepare_v2(db->w, "DELETE FROM oauth_codes WHERE code_hash=?", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_blob(st, 1, code_h, 32, SQLITE_STATIC);
+            sqlite3_step(st); sqlite3_finalize(st);
+        }
+    }
+    srv_db_wunlock(db);
+
+    if (!found || exp <= (long)time(NULL)) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "unknown or expired code");
+        return 400;
+    }
+    if (strcmp(client_id, st_client) != 0 || strcmp(redirect_uri, st_redirect) != 0) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "client/redirect mismatch");
+        return 400;
+    }
+    if (!pkce_s256_verify(verifier, st_challenge)) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "PKCE verification failed");
+        return 400;
+    }
+    issue_tokens(c, db, st_client, uid, st_scope, st_resource);
+    return 200;
+}
+
+static int grant_refresh(struct mg_connection *c, SrvDb *db, const char *body, int n) {
+    char refresh[128], client_id[64];
+    char st_client[64], st_scope[256], st_resource[560];
+    unsigned char rh[32];
+    long uid = 0, exp = 0;
+    int found = 0, spent = 0;
+    sqlite3_stmt *st = NULL;
+
+    if (mg_get_var(body, (size_t)n, "refresh_token", refresh, sizeof refresh) < 0) refresh[0] = 0;
+    if (mg_get_var(body, (size_t)n, "client_id", client_id, sizeof client_id) < 0) client_id[0] = 0;
+
+    if (srv_token_hash(refresh, rh) != 0) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "bad refresh token");
+        return 400;
+    }
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w,
+            "SELECT client_id,uid,scope,resource,expires_at FROM oauth_tokens"
+            " WHERE token_hash=? AND kind='refresh'", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, rh, 32, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            strncpy(st_client,   (const char *)sqlite3_column_text(st, 0), sizeof st_client - 1);   st_client[sizeof st_client - 1] = 0;
+            uid = (long)sqlite3_column_int64(st, 1);
+            strncpy(st_scope,    (const char *)sqlite3_column_text(st, 2), sizeof st_scope - 1);    st_scope[sizeof st_scope - 1] = 0;
+            strncpy(st_resource, (const char *)sqlite3_column_text(st, 3), sizeof st_resource - 1); st_resource[sizeof st_resource - 1] = 0;
+            exp = (long)sqlite3_column_int64(st, 4);
+            found = 1;
+        }
+        sqlite3_finalize(st); st = NULL;
+    }
+    if (found) {   /* rotate: delete the presented refresh token */
+        if (sqlite3_prepare_v2(db->w, "DELETE FROM oauth_tokens WHERE token_hash=?", -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_blob(st, 1, rh, 32, SQLITE_STATIC);
+            spent = sqlite3_step(st) == SQLITE_DONE;
+            sqlite3_finalize(st);
+        }
+    }
+    srv_db_wunlock(db);
+
+    if (!found || !spent || exp <= (long)time(NULL) || strcmp(client_id, st_client) != 0) {
+        send_json_err(c, 400, "Bad Request", "invalid_grant", "invalid refresh token");
+        return 400;
+    }
+    issue_tokens(c, db, st_client, uid, st_scope, st_resource);
+    return 200;
+}
+
+int h_oauth_token(struct mg_connection *c, void *app) {
+    SrvDb *db = srv_app_db(app);
+    char body[4096], grant[48];
+    int n;
+
+    n = read_body(c, body, (int)sizeof body);
+    if (n < 0) { send_json_err(c, 413, "Payload Too Large", "invalid_request", "body too large"); return 413; }
+    if (mg_get_var(body, (size_t)n, "grant_type", grant, sizeof grant) < 0) grant[0] = 0;
+
+    if (strcmp(grant, "authorization_code") == 0) return grant_auth_code(c, db, body, n);
+    if (strcmp(grant, "refresh_token") == 0)      return grant_refresh(c, db, body, n);
+    send_json_err(c, 400, "Bad Request", "unsupported_grant_type", "unsupported grant_type");
+    return 400;
+}
+
+/* ---- resource-server hook (for 4b) -------------------------------------- */
+
+long srv_oauth_token_user(SrvDb *db, const char *token,
+                          char *scope_out, size_t scope_cap) {
+    unsigned char th[32];
+    sqlite3 *r;
+    sqlite3_stmt *st = NULL;
+    long uid = 0, exp = 0;
+
+    if (scope_out && scope_cap) scope_out[0] = 0;
+    if (srv_token_hash(token, th) != 0) return 0;
+    r = srv_db_ropen(db);
+    if (!r) return 0;
+    if (sqlite3_prepare_v2(r,
+            "SELECT uid,scope,expires_at FROM oauth_tokens WHERE token_hash=? AND kind='access'",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, th, 32, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            uid = (long)sqlite3_column_int64(st, 0);
+            if (scope_out && scope_cap) {
+                const char *sc = (const char *)sqlite3_column_text(st, 1);
+                strncpy(scope_out, sc ? sc : "", scope_cap - 1);
+                scope_out[scope_cap - 1] = 0;
+            }
+            exp = (long)sqlite3_column_int64(st, 2);
+        }
+        sqlite3_finalize(st);
+    }
+    srv_db_rclose(r);
+    if (uid && exp <= (long)time(NULL)) return 0;
+    return uid;
+}
+
 /* ---- registration (RFC 7591) -------------------------------------------- */
 
 int h_oauth_register(struct mg_connection *c, void *app) {

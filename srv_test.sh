@@ -122,6 +122,52 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" \
 [ "$code" = "403" ] || fail "wrong csrf should 403, got $code"
 echo "PASS oauth authorize (code)"
 
+# --- oauth: token exchange + rotation ---
+VERIFIER="dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+TOK=$(curl -fsS -X POST \
+    --data-urlencode "grant_type=authorization_code" \
+    --data-urlencode "code=$CODE" \
+    --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "client_id=$CID" \
+    --data-urlencode "code_verifier=$VERIFIER" \
+    $BASE/oauth/token)
+echo "$TOK" | grep -q '"token_type":"Bearer"' || fail "token response is Bearer"
+echo "$TOK" | grep -q '"boards:read boards:write"' || fail "token echoes granted scope"
+AT=$(echo "$TOK" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+RT=$(echo "$TOK" | sed -n 's/.*"refresh_token":"\([^"]*\)".*/\1/p')
+[ ${#AT} = 43 ] && [ ${#RT} = 43 ] || fail "access+refresh tokens present"
+# reusing a spent code fails
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    --data-urlencode "grant_type=authorization_code" --data-urlencode "code=$CODE" \
+    --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "client_id=$CID" --data-urlencode "code_verifier=$VERIFIER" \
+    $BASE/oauth/token)
+[ "$code" = "400" ] || fail "spent code should 400, got $code"
+# refresh rotation: new tokens, old refresh dies
+TOK2=$(curl -fsS -X POST --data-urlencode "grant_type=refresh_token" \
+    --data-urlencode "refresh_token=$RT" --data-urlencode "client_id=$CID" $BASE/oauth/token)
+RT2=$(echo "$TOK2" | sed -n 's/.*"refresh_token":"\([^"]*\)".*/\1/p')
+[ ${#RT2} = 43 ] && [ "$RT2" != "$RT" ] || fail "refresh rotated to a new token"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-urlencode "grant_type=refresh_token" \
+    --data-urlencode "refresh_token=$RT" --data-urlencode "client_id=$CID" $BASE/oauth/token)
+[ "$code" = "400" ] || fail "old refresh token should be dead after rotation, got $code"
+echo "PASS oauth token exchange + rotation"
+
+# a fresh code with a WRONG verifier fails PKCE
+CSRF=$(curl -fsS -b "$JAR" "$BASE/oauth/authorize?$AUTHQ" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p')
+LOC=$(curl -s -o /dev/null -D - -b "$JAR" \
+    --data-urlencode "client_id=$CID" --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "scope=boards:read" --data-urlencode "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" \
+    --data-urlencode "resource=$BASE/mcp" --data-urlencode "csrf=$CSRF" --data-urlencode "decision=allow" \
+    $BASE/oauth/authorize | tr -d '\r')
+CODE2=$(echo "$LOC" | sed -n 's#.*[?&]code=\([^&]*\).*#\1#p')
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST --data-urlencode "grant_type=authorization_code" \
+    --data-urlencode "code=$CODE2" --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "client_id=$CID" --data-urlencode "code_verifier=wrongVERIFIERwrongVERIFIERwrongVERIFIERwro" \
+    $BASE/oauth/token)
+[ "$code" = "400" ] || fail "wrong PKCE verifier should 400, got $code"
+echo "PASS oauth PKCE enforcement"
+
 # --- web: board detail page ---
 curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
     || fail "detail page shows the board title"
