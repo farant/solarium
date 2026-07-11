@@ -156,6 +156,23 @@ if [ "$MODE" = "pkcetest" ]; then
     exit 0
 fi
 
+# Build + run the OAuth layer test under the sanitizers. srv_oauth.c pulls in
+# civetweb.h (mg_* in handlers) so we link civetweb.o like srvsynctest, even
+# though this test exercises only the pure helpers.
+if [ "$MODE" = "srvoauthtest" ]; then
+    vendor_objs
+    clang -std=c11 -g -O1 -fno-omit-frame-pointer \
+        -fsanitize=address,undefined \
+        -Wall -Wextra -isystem vendor \
+        srv_oauth.c srv_db.c srv_auth.c srv_web.c srv_rand.c \
+        sha256.c b64.c json.c nid.c pkce.c srv_oauth_test.c \
+        vendor/sqlite3.o vendor/civetweb.o \
+        -lpthread -lm \
+        -o srv_oauth_test
+    echo "built ./srv_oauth_test (ASan + UBSan) — run it; sanitizers report on stderr"
+    exit 0
+fi
+
 # Verify our code stays C89 / Dependable-C compatible. We don't BUILD in c89
 # mode (the normal build is c11) — we just check that the code COULD. GLFW/GL
 # headers go through -isystem so their own non-C89-isms don't trip -pedantic.
