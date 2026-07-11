@@ -322,7 +322,7 @@ static int h_board_get(struct mg_connection *c, void *ud) {
             " FROM cards c"
             " LEFT JOIN users u ON u.id=c.updated_by AND c.updated_by<>0"
             " WHERE c.board_nid=?1 AND c.deleted=0"
-            " ORDER BY c.page, c.y DESC, c.x ASC LIMIT 2000", -1, &st, NULL) == SQLITE_OK) {
+            " ORDER BY c.page, c.y DESC, c.x ASC LIMIT 2001", -1, &st, NULL) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, nid, -1, SQLITE_STATIC);
         while (n < 2000 && sqlite3_step(st) == SQLITE_ROW) {
             const char *txt = (const char *)sqlite3_column_text(st, 3);
