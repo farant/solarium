@@ -389,7 +389,8 @@ static const Route ROUTES[] = {
     { "POST", "/sync/push",   h_sync_push    },
     { "GET",  "/sync/pull",   h_sync_pull    },
     { "GET",  "/.well-known/oauth-authorization-server", h_oauth_meta     },
-    { "GET",  "/.well-known/oauth-protected-resource",   h_oauth_resource }
+    { "GET",  "/.well-known/oauth-protected-resource",   h_oauth_resource },
+    { "POST", "/oauth/register", h_oauth_register }
 };
 
 static int route_all(struct mg_connection *c, void *ud) {

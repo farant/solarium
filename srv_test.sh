@@ -71,6 +71,14 @@ echo "$res" | grep -q '"resource"' || fail "PR metadata has resource"
 echo "$res" | grep -q '/mcp' || fail "PR metadata resource points at /mcp"
 echo "PASS oauth discovery"
 
+# --- oauth: dynamic client registration ---
+reg='{"redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"client_name":"itest client"}'
+CID=$(curl -fsS -X POST -d "$reg" $BASE/oauth/register | sed -n 's/.*"client_id":"\([^"]*\)".*/\1/p')
+[ ${#CID} = 43 ] || fail "register returns a 43-char client_id, got '$CID'"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{"client_name":"no uris"}' $BASE/oauth/register)
+[ "$code" = "400" ] || fail "register without redirect_uris should 400, got $code"
+echo "PASS oauth register"
+
 # --- web: board detail page ---
 curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
     || fail "detail page shows the board title"
