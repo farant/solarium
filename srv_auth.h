@@ -39,4 +39,12 @@ long srv_auth_device_user(SrvDb *db, const char *token, char machine_out[64]);
    at server boot and after each successful device auth. */
 void srv_auth_sweep(SrvDb *db);
 
+/* Reusable opaque-token primitives (shared by sessions, device tokens, and
+   the OAuth grant machinery). Mint: token_out gets 43 base64url chars + NUL,
+   hash_out gets its 32-byte SHA-256 (store the hash, hand out the token).
+   Hash: recompute a presented token's hash for a by-hash lookup; returns 0 on
+   the expected length, -1 otherwise. */
+void srv_token_mint(char token_out[SRV_TOKEN_CHARS + 1], unsigned char hash_out[32]);
+int  srv_token_hash(const char *token, unsigned char hash_out[32]);
+
 #endif /* SRV_AUTH_H */

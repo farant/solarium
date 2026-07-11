@@ -25,6 +25,19 @@ static int name_ok(const char *name) {
     return 1;
 }
 
+void srv_token_mint(char token_out[SRV_TOKEN_CHARS + 1], unsigned char hash_out[32]) {
+    unsigned char raw[32];
+    srv_rand_bytes(raw, sizeof raw);
+    b64url_encode(raw, sizeof raw, token_out);   /* exactly 43 chars */
+    sha256(token_out, SRV_TOKEN_CHARS, hash_out);
+}
+
+int srv_token_hash(const char *token, unsigned char hash_out[32]) {
+    if (!token || strlen(token) != SRV_TOKEN_CHARS) return -1;
+    sha256(token, SRV_TOKEN_CHARS, hash_out);
+    return 0;
+}
+
 int srv_auth_user_create_iters(SrvDb *db, const char *name,
                                const char *password, sol_u32 iters) {
     unsigned char salt[16], hash[32];
@@ -60,7 +73,7 @@ int srv_auth_user_create(SrvDb *db, const char *name, const char *password) {
 long srv_auth_login(SrvDb *db, const char *name, const char *password,
                     char token_out[SRV_TOKEN_CHARS + 1]) {
     static const unsigned char DUMMY_SALT[16] = {0};
-    unsigned char salt[16], stored[32], calc[32], raw[32], th[32];
+    unsigned char salt[16], stored[32], calc[32], th[32];
     sqlite3_stmt *st = NULL;
     sol_u32 iters = SRV_PBKDF2_ITERS;
     long uid = 0, now;
@@ -99,9 +112,7 @@ long srv_auth_login(SrvDb *db, const char *name, const char *password,
     if (!sha256_ct_equal(calc, stored, 32)) return 0;
 
     /* mint the session: token to the caller, only its hash at rest */
-    srv_rand_bytes(raw, sizeof raw);
-    b64url_encode(raw, sizeof raw, token_out);       /* exactly 43 chars */
-    sha256(token_out, SRV_TOKEN_CHARS, th);
+    srv_token_mint(token_out, th);
     now = (long)time(NULL);
 
     srv_db_wlock(db);
@@ -237,7 +248,7 @@ long srv_auth_device_create(SrvDb *db, const char *user, const char *pass,
                             const char *machine, const char *name,
                             char token_out[SRV_TOKEN_CHARS + 1]) {
     static const unsigned char DUMMY_SALT[16] = {0};
-    unsigned char salt[16], stored[32], calc[32], raw[32], th[32];
+    unsigned char salt[16], stored[32], calc[32], th[32];
     sqlite3_stmt *st = NULL;
     sol_u32 iters = SRV_PBKDF2_ITERS;
     long uid = 0, now;
@@ -281,9 +292,7 @@ long srv_auth_device_create(SrvDb *db, const char *user, const char *pass,
     if (!sha256_ct_equal(calc, stored, 32)) return 0;
 
     /* mint the device token: token to the caller, only its hash at rest */
-    srv_rand_bytes(raw, sizeof raw);
-    b64url_encode(raw, sizeof raw, token_out);       /* exactly 43 chars */
-    sha256(token_out, SRV_TOKEN_CHARS, th);
+    srv_token_mint(token_out, th);
     now = (long)time(NULL);
 
     srv_db_wlock(db);

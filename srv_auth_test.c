@@ -115,6 +115,17 @@ int main(void) {
         }
     }
 
+    /* reusable token mint/hash primitives (used by srv_oauth) */
+    {
+        char t[SRV_TOKEN_CHARS + 1];
+        unsigned char h1[32], h2[32];
+        srv_token_mint(t, h1);
+        expect(strlen(t) == SRV_TOKEN_CHARS, "minted token is 43 chars");
+        expect(srv_token_hash(t, h2) == 0 && memcmp(h1, h2, 32) == 0,
+               "srv_token_hash reproduces the mint hash");
+        expect(srv_token_hash("tooshort", h2) != 0, "srv_token_hash rejects wrong length");
+    }
+
     srv_db_close(&db);
     unlink(DBF); unlink(DBF "-wal"); unlink(DBF "-shm");
     if (g_fail) { printf("srv_auth_test: FAIL\n"); return 1; }
