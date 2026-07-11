@@ -6,6 +6,7 @@
 #include "srv_web.h"    /* Sb, sb_*, web_page_error (generic) */
 #include "srv_sync.h"   /* srv_app_db */
 #include "pkce.h"
+#include "sha256.h"
 #include "json.h"
 
 #include <civetweb.h>
@@ -355,6 +356,92 @@ int h_oauth_authorize_get(struct mg_connection *c, void *app) {
     send_html(c, 200, "OK", &page);
     sb_free(&page);
     return 200;
+}
+
+int h_oauth_authorize_post(struct mg_connection *c, void *app) {
+    SrvDb *db = srv_app_db(app);
+    SrvOAuthCfg *cfg = srv_app_oauth_cfg(app);
+    char body[4096];
+    char client_id[64], redirect_uri[512], scope[256], state[256];
+    char challenge[128], resource[560], form_csrf[128], decision[16];
+    char uris[2048], cname[256], sid[SRV_TOKEN_CHARS + 1], real_csrf[SRV_TOKEN_CHARS + 1];
+    char code[SRV_TOKEN_CHARS + 1], enc_state[512], loc[1200];
+    unsigned char code_h[32];
+    long uid, now;
+    int n, ok = 0;
+    sqlite3_stmt *st = NULL;
+
+    n = read_body(c, body, (int)sizeof body);
+    if (n < 0) { send_err_page(c, 413, "Payload Too Large", "Request too large."); return 413; }
+
+    uid = oauth_session(c, db, sid);
+    if (uid <= 0) { send_redirect(c, "/login", NULL); return 302; }
+
+    if (mg_get_var(body, (size_t)n, "client_id", client_id, sizeof client_id) < 0) client_id[0] = 0;
+    if (mg_get_var(body, (size_t)n, "redirect_uri", redirect_uri, sizeof redirect_uri) < 0) redirect_uri[0] = 0;
+    if (mg_get_var(body, (size_t)n, "scope", scope, sizeof scope) < 0) scope[0] = 0;
+    if (mg_get_var(body, (size_t)n, "state", state, sizeof state) < 0) state[0] = 0;
+    if (mg_get_var(body, (size_t)n, "code_challenge", challenge, sizeof challenge) < 0) challenge[0] = 0;
+    if (mg_get_var(body, (size_t)n, "resource", resource, sizeof resource) < 0) resource[0] = 0;
+    if (mg_get_var(body, (size_t)n, "csrf", form_csrf, sizeof form_csrf) < 0) form_csrf[0] = 0;
+    if (mg_get_var(body, (size_t)n, "decision", decision, sizeof decision) < 0) decision[0] = 0;
+
+    /* CSRF: constant-time compare against the session's stored token. */
+    session_csrf(db, sid, real_csrf);
+    if (strlen(form_csrf) != SRV_TOKEN_CHARS
+        || !sha256_ct_equal(form_csrf, real_csrf, SRV_TOKEN_CHARS)) {
+        send_err_page(c, 403, "Forbidden", "Invalid or missing CSRF token.");
+        return 403;
+    }
+
+    /* Re-validate client + redirect_uri against the DB (never trust the POST). */
+    if (!client_id[0] || !client_lookup(db, client_id, uris, sizeof uris, cname, sizeof cname)
+        || !oauth_redirect_allowed(uris, redirect_uri)) {
+        send_err_page(c, 400, "Bad Request", "Invalid client or redirect_uri.");
+        return 400;
+    }
+    if (!oauth_scope_subset(cfg, scope) || !challenge[0]) {
+        send_err_page(c, 400, "Bad Request", "Invalid scope or challenge.");
+        return 400;
+    }
+    if (resource[0] && strcmp(resource, cfg->resource) != 0) {
+        send_err_page(c, 400, "Bad Request", "Invalid resource.");
+        return 400;
+    }
+
+    mg_url_encode(state, enc_state, sizeof enc_state);
+
+    if (strcmp(decision, "allow") != 0) {          /* Deny (or anything else) */
+        sprintf(loc, "%s?error=access_denied&state=%s", redirect_uri, enc_state);
+        send_redirect(c, loc, NULL);
+        return 302;
+    }
+
+    /* Allow: mint + store a single-use code (hash at rest), 60s TTL. */
+    srv_token_mint(code, code_h);
+    now = (long)time(NULL);
+    srv_db_wlock(db);
+    if (sqlite3_prepare_v2(db->w,
+            "INSERT INTO oauth_codes(code_hash,client_id,uid,redirect_uri,scope,"
+            "code_challenge,resource,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+            -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, code_h, 32, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, client_id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)uid);
+        sqlite3_bind_text(st, 4, redirect_uri, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 5, scope, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 6, challenge, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 7, resource, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 8, (sqlite3_int64)(now + 60));
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        sqlite3_finalize(st);
+    }
+    srv_db_wunlock(db);
+    if (!ok) { send_err_page(c, 500, "Internal Server Error", "Could not issue code."); return 500; }
+
+    sprintf(loc, "%s?code=%s&state=%s", redirect_uri, code, enc_state);
+    send_redirect(c, loc, NULL);
+    return 302;
 }
 
 /* ---- registration (RFC 7591) -------------------------------------------- */

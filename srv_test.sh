@@ -91,6 +91,37 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$BASE/oauth/authorize?r
 [ "$code" = "400" ] || fail "bad redirect_uri should 400 (no open redirect), got $code"
 echo "PASS oauth authorize (consent)"
 
+# --- oauth: authorize POST (issue code) ---
+# grab the csrf token from the consent page
+CSRF=$(curl -fsS -b "$JAR" "$BASE/oauth/authorize?$AUTHQ" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p')
+[ ${#CSRF} = 43 ] || fail "extracted csrf token, got '$CSRF'"
+# Allow -> 302 with ?code=
+LOC=$(curl -s -o /dev/null -D - -b "$JAR" \
+    --data-urlencode "client_id=$CID" \
+    --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "scope=boards:read boards:write" \
+    --data-urlencode "state=xyz" \
+    --data-urlencode "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" \
+    --data-urlencode "resource=$BASE/mcp" \
+    --data-urlencode "csrf=$CSRF" \
+    --data-urlencode "decision=allow" \
+    $BASE/oauth/authorize | tr -d '\r')
+echo "$LOC" | grep -q 'Location: https://claude.ai/api/mcp/auth_callback?code=' || fail "allow issues a code redirect"
+echo "$LOC" | grep -q 'state=xyz' || fail "code redirect echoes state"
+CODE=$(echo "$LOC" | sed -n 's#.*[?&]code=\([^&]*\).*#\1#p')
+[ ${#CODE} = 43 ] || fail "extracted auth code, got '$CODE'"
+# a wrong csrf is rejected
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" \
+    --data-urlencode "client_id=$CID" \
+    --data-urlencode "redirect_uri=https://claude.ai/api/mcp/auth_callback" \
+    --data-urlencode "scope=boards:read" \
+    --data-urlencode "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" \
+    --data-urlencode "csrf=wrongwrongwrongwrongwrongwrongwrongwrongwro" \
+    --data-urlencode "decision=allow" \
+    $BASE/oauth/authorize)
+[ "$code" = "403" ] || fail "wrong csrf should 403, got $code"
+echo "PASS oauth authorize (code)"
+
 # --- web: board detail page ---
 curl -fsS -b "$JAR" $BASE/boards/$BID | grep -q 'Welcome to Solarium' \
     || fail "detail page shows the board title"
