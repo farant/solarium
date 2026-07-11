@@ -27,11 +27,13 @@ void web_reltime(long now, long then, char *out);
 typedef struct WebBoardRow {
     char nid[NID_LEN + 1];
     char title[256];
+    char world[64];   /* "" when the board has no world */
+    char by[64];      /* "" -> rendered as "system"     */
     long updated_at;
 } WebBoardRow;
 
 void web_page_login (Sb *out, const char *err_msg);   /* err_msg NULL = none */
-void web_page_boards(Sb *out, const WebBoardRow *rows, int n);
+void web_page_boards(Sb *out, const WebBoardRow *rows, int n, long now);
 void web_page_error (Sb *out, int status, const char *msg);
 
 #endif /* SRV_WEB_H */

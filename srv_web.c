@@ -124,7 +124,7 @@ void web_page_login(Sb *out, const char *err_msg) {
     page_close(out);
 }
 
-void web_page_boards(Sb *out, const WebBoardRow *rows, int n) {
+void web_page_boards(Sb *out, const WebBoardRow *rows, int n, long now) {
     int i;
     page_open(out, "Boards");
     sb_puts(out,
@@ -136,10 +136,21 @@ void web_page_boards(Sb *out, const WebBoardRow *rows, int n) {
     } else {
         sb_puts(out, "<ul>");
         for (i = 0; i < n; i++) {
-            sb_puts(out, "<li>");
-            sb_put_html(out, rows[i].title[0] ? rows[i].title : "(untitled)");
-            sb_puts(out, " <span class=\"muted\">");
+            char rt[32];
+            web_reltime(now, rows[i].updated_at, rt);
+            sb_puts(out, "<li><a href=\"/boards/");
             sb_put_html(out, rows[i].nid);
+            sb_puts(out, "\">");
+            sb_put_html(out, rows[i].title[0] ? rows[i].title : "(untitled)");
+            sb_puts(out, "</a> <span class=\"muted\">");
+            if (rows[i].world[0]) {
+                sb_put_html(out, rows[i].world);
+                sb_puts(out, " · ");
+            }
+            sb_puts(out, "updated ");
+            sb_put_html(out, rt);
+            sb_puts(out, " by ");
+            sb_put_html(out, rows[i].by[0] ? rows[i].by : "system");
             sb_puts(out, "</span></li>");
         }
         sb_puts(out, "</ul>");

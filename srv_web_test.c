@@ -48,26 +48,34 @@ int main(void) {
     expect(strstr(s.buf, "Bad username or password.") != NULL, "error text shown");
     sb_free(&s);
 
-    /* boards page: titles escaped, logout form present */
+    /* boards page: titles escaped, linked, with world + attribution */
     memset(rows, 0, sizeof rows);
     strcpy(rows[0].nid, "AAAAAAAAAAAAAAAAAAAAAAAAAA");
     strcpy(rows[0].title, "<script>alert(1)</script>");
+    strcpy(rows[0].world, "Home");
+    strcpy(rows[0].by, "fran");
     rows[0].updated_at = 100;
     strcpy(rows[1].nid, "BBBBBBBBBBBBBBBBBBBBBBBBBB");
     strcpy(rows[1].title, "Reading & writing");
+    /* rows[1].world and rows[1].by left empty on purpose */
     rows[1].updated_at = 200;
 
     sb_init(&s);
-    web_page_boards(&s, rows, 2);
+    web_page_boards(&s, rows, 2, 300L);
     expect(strstr(s.buf, "<script>alert(1)</script>") == NULL, "script tag not raw");
     expect(strstr(s.buf, "&lt;script&gt;") != NULL, "script tag escaped");
     expect(strstr(s.buf, "Reading &amp; writing") != NULL, "ampersand escaped");
     expect(strstr(s.buf, "action=\"/logout\"") != NULL, "logout form present");
+    expect(strstr(s.buf, "href=\"/boards/AAAAAAAAAAAAAAAAAAAAAAAAAA\"") != NULL,
+           "board title links to detail");
+    expect(strstr(s.buf, "Home") != NULL, "world label shown");
+    expect(strstr(s.buf, "by fran") != NULL, "attribution username shown");
+    expect(strstr(s.buf, "by system") != NULL, "empty actor renders as system");
     sb_free(&s);
 
     /* empty state */
     sb_init(&s);
-    web_page_boards(&s, rows, 0);
+    web_page_boards(&s, rows, 0, 300L);
     expect(strstr(s.buf, "No boards yet") != NULL, "empty state");
     sb_free(&s);
 

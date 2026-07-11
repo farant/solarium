@@ -8,6 +8,7 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <civetweb.h>
 
@@ -243,7 +244,7 @@ static int h_boards_get(struct mg_connection *c, void *ud) {
     srv_db_rclose(r);
 
     sb_init(&b);
-    web_page_boards(&b, rows, n);
+    web_page_boards(&b, rows, n, (long)time(NULL));
     send_page(c, 200, "OK", &b, NULL);
     sb_free(&b);
     free(rows);
