@@ -40,6 +40,24 @@ int main(void) {
     expect(table_exists(db.w, "users"), "users table");
     expect(table_exists(db.w, "sessions"), "sessions table");
     expect(table_exists(db.w, "login_attempts"), "login_attempts table");
+    expect(table_exists(db.w, "oauth_clients"), "oauth_clients table");
+    expect(table_exists(db.w, "oauth_codes"), "oauth_codes table");
+    expect(table_exists(db.w, "oauth_tokens"), "oauth_tokens table");
+    {   /* sessions.csrf column exists (migration v3) */
+        sqlite3_stmt *cs = NULL;
+        int have_csrf = sqlite3_prepare_v2(db.w, "SELECT csrf FROM sessions LIMIT 0",
+                                           -1, &cs, NULL) == SQLITE_OK;
+        sqlite3_finalize(cs);
+        expect(have_csrf, "sessions.csrf column");
+    }
+    {   /* user_version advanced to 3 */
+        sqlite3_stmt *uv = NULL;
+        int ver = 0;
+        if (sqlite3_prepare_v2(db.w, "PRAGMA user_version;", -1, &uv, NULL) == SQLITE_OK
+            && sqlite3_step(uv) == SQLITE_ROW) ver = sqlite3_column_int(uv, 0);
+        sqlite3_finalize(uv);
+        expect(ver == 3, "user_version == 3");
+    }
 
     /* WAL is active */
     st = NULL;

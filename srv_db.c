@@ -75,6 +75,34 @@ static const char *MIGRATIONS[] = {
     "  name       TEXT NOT NULL DEFAULT '',"
     "  created_at INTEGER NOT NULL,"
     "  last_seen  INTEGER NOT NULL) WITHOUT ROWID;"
+    ,
+    /* v3 — OAuth 2.1 authorization server (sub-project 4a). Auth state, not
+       event-sourced. code_hash/token_hash are SHA-256 BLOBs like sessions. */
+    "CREATE TABLE oauth_clients("
+    "  client_id     TEXT PRIMARY KEY,"
+    "  name          TEXT NOT NULL DEFAULT '',"
+    "  redirect_uris TEXT NOT NULL DEFAULT '',"
+    "  created_at    INTEGER NOT NULL) WITHOUT ROWID;"
+    "CREATE TABLE oauth_codes("
+    "  code_hash      BLOB PRIMARY KEY,"
+    "  client_id      TEXT NOT NULL,"
+    "  uid            INTEGER NOT NULL,"
+    "  redirect_uri   TEXT NOT NULL,"
+    "  scope          TEXT NOT NULL DEFAULT '',"
+    "  code_challenge TEXT NOT NULL DEFAULT '',"
+    "  resource       TEXT NOT NULL DEFAULT '',"
+    "  expires_at     INTEGER NOT NULL) WITHOUT ROWID;"
+    "CREATE TABLE oauth_tokens("
+    "  token_hash BLOB PRIMARY KEY,"
+    "  kind       TEXT NOT NULL,"
+    "  client_id  TEXT NOT NULL,"
+    "  uid        INTEGER NOT NULL,"
+    "  scope      TEXT NOT NULL DEFAULT '',"
+    "  resource   TEXT NOT NULL DEFAULT '',"
+    "  refresh_of TEXT NOT NULL DEFAULT '',"
+    "  expires_at INTEGER NOT NULL) WITHOUT ROWID;"
+    "CREATE INDEX idx_oauth_tokens_kind ON oauth_tokens(kind);"
+    "ALTER TABLE sessions ADD COLUMN csrf TEXT NOT NULL DEFAULT '';"
 };
 
 static int db_exec_on(sqlite3 *c, const char *sql) {
