@@ -78,6 +78,21 @@ int main(void) {
            "error page");
     sb_free(&s);
 
+    /* web_reltime: deterministic buckets (now passed in, not read from clock) */
+    {
+        char rt[32];
+        web_reltime(1000L, 1000L, rt);
+        expect(strcmp(rt, "just now") == 0, "reltime just now");
+        web_reltime(1000L, 940L, rt);           /* delta 60 */
+        expect(strcmp(rt, "1 min ago") == 0, "reltime minutes");
+        web_reltime(10000L, 2800L, rt);         /* delta 7200 */
+        expect(strcmp(rt, "2 h ago") == 0, "reltime hours");
+        web_reltime(200000L, 27200L, rt);       /* delta 172800 */
+        expect(strcmp(rt, "2 days ago") == 0, "reltime days");
+        web_reltime(5000000L, 0L, rt);          /* delta > 30 days; then=epoch */
+        expect(strcmp(rt, "on 1970-01-01") == 0, "reltime absolute date");
+    }
+
     if (g_fail) { printf("srv_web_test: FAIL\n"); return 1; }
     printf("srv_web_test: all ok\n");
     return 0;

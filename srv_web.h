@@ -19,6 +19,11 @@ void sb_puts    (Sb *s, const char *str);
 void sb_put_html(Sb *s, const char *str);   /* & < > " ' escaped */
 void sb_put_long(Sb *s, long v);
 
+/* Human relative time: writes into out[>=32]. now/then are Unix seconds; now
+   is a parameter (not the clock) so callers and tests are deterministic.
+   "just now" / "N min ago" / "N h ago" / "N days ago" / "on YYYY-MM-DD". */
+void web_reltime(long now, long then, char *out);
+
 typedef struct WebBoardRow {
     char nid[NID_LEN + 1];
     char title[256];

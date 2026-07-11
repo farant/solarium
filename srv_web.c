@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 void sb_init(Sb *s) {
     s->cap = 256;
@@ -57,6 +58,25 @@ void sb_put_long(Sb *s, long v) {
     char buf[32];
     sprintf(buf, "%ld", v);
     sb_puts(s, buf);
+}
+
+void web_reltime(long now, long then, char *out) {
+    long d = now - then;
+    if (d < 0) d = 0;
+    if (d < 60) {
+        strcpy(out, "just now");
+    } else if (d < 3600) {
+        sprintf(out, "%ld min ago", d / 60);
+    } else if (d < 86400) {
+        sprintf(out, "%ld h ago", d / 3600);
+    } else if (d < 2592000) {
+        sprintf(out, "%ld days ago", d / 86400);
+    } else {
+        time_t t = (time_t)then;
+        struct tm *tm = gmtime(&t);
+        if (tm) strftime(out, 32, "on %Y-%m-%d", tm);
+        else strcpy(out, "long ago");
+    }
 }
 
 /* ---- pages ------------------------------------------------------------- */
