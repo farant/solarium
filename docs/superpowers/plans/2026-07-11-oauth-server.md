@@ -436,10 +436,11 @@ Expected: FAIL — `srv_oauth.h` / `srv_oauth.c` do not exist yet.
 
 ```c
 /* srv_oauth.h — OAuth 2.1 authorization server (sub-project 4a). The core is
-   domain-quarantined: it treats scope/resource as opaque strings and knows
-   nothing of boards/worlds. A host app supplies a scope registry + issuer via
-   SrvOAuthCfg. Handlers register in srv_main.c's ROUTES[]; SrvApp is opaque
-   here, reached through srv_app_db / srv_app_oauth_cfg (like srv_sync). */
+   domain-quarantined: it treats scope/resource as opaque strings and is
+   application-agnostic (no host-domain vocabulary). A host app supplies a
+   scope registry + issuer via SrvOAuthCfg. Handlers register in srv_main.c's
+   ROUTES[]; SrvApp is opaque here, reached through srv_app_db /
+   srv_app_oauth_cfg (like srv_sync). */
 #ifndef SRV_OAUTH_H
 #define SRV_OAUTH_H
 
@@ -490,7 +491,7 @@ long srv_oauth_token_user(SrvDb *db, const char *token,
 
 ```c
 /* srv_oauth.c — see srv_oauth.h. OAuth 2.1 authorization server. Strict C89.
-   Self-contained + domain-quarantined: no board/world/card/scene vocabulary.
+   Self-contained + domain-quarantined: no host-application vocabulary.
    Handlers arrive across Tasks 5-9; this file starts with the pure helpers. */
 #include "srv_oauth.h"
 #include "srv_auth.h"   /* SRV_TOKEN_CHARS, srv_token_mint/hash */
