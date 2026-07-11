@@ -1,6 +1,6 @@
 /* srv_oauth.h — OAuth 2.1 authorization server (sub-project 4a). The core is
-   domain-quarantined: it treats scope/resource as opaque strings and knows
-   nothing of boards/worlds. A host app supplies a scope registry + issuer via
+   domain-quarantined: it treats scope/resource as opaque strings and is
+   application-agnostic (no host-domain vocabulary). A host app supplies a scope registry + issuer via
    SrvOAuthCfg. Handlers register in srv_main.c's ROUTES[]; SrvApp is opaque
    here, reached through srv_app_db / srv_app_oauth_cfg (like srv_sync). */
 #ifndef SRV_OAUTH_H

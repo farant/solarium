@@ -1,5 +1,5 @@
 /* srv_oauth.c — see srv_oauth.h. OAuth 2.1 authorization server. Strict C89.
-   Self-contained + domain-quarantined: no board/world/card/scene vocabulary.
+   Self-contained + domain-quarantined: no host-application vocabulary.
    Handlers arrive across Tasks 5-9; this file starts with the pure helpers. */
 #include "srv_oauth.h"
 #include "srv_auth.h"   /* SRV_TOKEN_CHARS, srv_token_mint/hash */
